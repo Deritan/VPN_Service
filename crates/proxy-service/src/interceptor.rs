@@ -3,8 +3,8 @@ use crossbeam_channel::{Receiver, Sender, bounded};
 use dashmap::DashMap;
 use etherparse::{NetSlice, SlicedPacket, TransportSlice};
 use ndisapi::{
-    DirectionFlags, EthMRequest, EthMRequestMut, FilterFlags, IntermediateBuffer,
-    Ndisapi, NetworkAdapterInfo,
+    DirectionFlags, EthMRequest, EthMRequestMut, FilterFlags, IntermediateBuffer, Ndisapi,
+    NetworkAdapterInfo,
 };
 use proxy_common::config::RuleAction;
 use proxy_common::logging::{LogCategory, LogLevel};
@@ -26,6 +26,7 @@ use windows::Win32::System::Threading::{
 };
 
 use crate::AppState;
+use crate::dns;
 use crate::process_table::{PortOwner, Proto, is_bypass_ipv4};
 
 const BATCH_SIZE: usize = 128;
@@ -72,12 +73,19 @@ impl InterceptorController {
             threads: std::sync::Mutex::new(Vec::new()),
         });
 
-        let ndis = Arc::new(SharedNdisapi(
-            Ndisapi::new("NDISRD")
-                .context("Не удалось открыть драйвер NDISRD (ndisrd.sys не установлен или не запущен)")?,
-        ));
+        let ndis = Arc::new(SharedNdisapi(Ndisapi::new("NDISRD").context(
+            "Не удалось открыть драйвер NDISRD (ndisrd.sys не установлен или не запущен)",
+        )?));
 
         let (pending_tx, pending_rx) = bounded::<PendingPacket>(2048);
+        let (dns_tx, dns_rx) = bounded::<(PendingPacket, Option<PortOwner>)>(512);
+        let dns_state = Arc::clone(&state);
+        let dns_ndis = Arc::clone(&ndis);
+        let dns_handle = std::thread::Builder::new()
+            .name("dns-worker".into())
+            .spawn(move || {
+                run_dns_worker(dns_state, dns_ndis, dns_rx);
+            })?;
         let log_throttle = Arc::new(DashMap::<(u32, Ipv4Addr, u16), Instant>::new());
 
         let worker_state = Arc::clone(&state);
@@ -86,7 +94,13 @@ impl InterceptorController {
         let worker_handle = std::thread::Builder::new()
             .name("port-resolver".into())
             .spawn(move || {
-                run_pending_worker(worker_state, worker_ndis, pending_rx, worker_throttle);
+                run_pending_worker(
+                    worker_state,
+                    worker_ndis,
+                    pending_rx,
+                    worker_throttle,
+                    dns_tx,
+                );
             })?;
 
         let main_state = Arc::clone(&state);
@@ -96,9 +110,13 @@ impl InterceptorController {
         let main_handle = std::thread::Builder::new()
             .name("ndisapi-loop".into())
             .spawn(move || {
-                if let Err(e) =
-                    run_ndisapi_loop(main_state.clone(), main_ctrl, main_ndis, pending_tx, main_throttle)
-                {
+                if let Err(e) = run_ndisapi_loop(
+                    main_state.clone(),
+                    main_ctrl,
+                    main_ndis,
+                    pending_tx,
+                    main_throttle,
+                ) {
                     main_state.log(
                         LogLevel::Error,
                         LogCategory::Interceptor,
@@ -113,6 +131,7 @@ impl InterceptorController {
         if let Ok(mut g) = ctrl.threads.lock() {
             g.push(main_handle);
             g.push(worker_handle);
+            g.push(dns_handle);
         }
 
         Ok(ctrl)
@@ -181,7 +200,10 @@ impl AdaptersGuard {
                     None,
                     None,
                     None,
-                    format!("Не удалось сменить режим адаптера {}: {e:#}", ad.info.get_name()),
+                    format!(
+                        "Не удалось сменить режим адаптера {}: {e:#}",
+                        ad.info.get_name()
+                    ),
                 );
             }
             if !enable {
@@ -226,7 +248,10 @@ impl Drop for AdaptersGuard {
     }
 }
 
-fn select_active_adapters(ndis: &Arc<SharedNdisapi>, state: &AppState) -> Result<Vec<ManagedAdapter>> {
+fn select_active_adapters(
+    ndis: &Arc<SharedNdisapi>,
+    state: &AppState,
+) -> Result<Vec<ManagedAdapter>> {
     let active_guids = get_active_ipv4_adapter_names();
     let all = ndis
         .get_tcpip_bound_adapters_info()
@@ -239,7 +264,10 @@ fn select_active_adapters(ndis: &Arc<SharedNdisapi>, state: &AppState) -> Result
         if info.get_medium() != 0 {
             continue;
         }
-        if name_lower.contains("wan") || name_lower.contains("miniport") || name_lower.contains("loopback") {
+        if name_lower.contains("wan")
+            || name_lower.contains("miniport")
+            || name_lower.contains("loopback")
+        {
             continue;
         }
         if info.get_hw_address().iter().all(|&b| b == 0) {
@@ -343,9 +371,8 @@ fn run_ndisapi_loop(
     let stop_handle = HANDLE(ctrl.stop_event as _);
     let mode_handle = HANDLE(ctrl.mode_event as _);
 
-    let mut buffers: Vec<IntermediateBuffer> = (0..BATCH_SIZE)
-        .map(|_| IntermediateBuffer::new())
-        .collect();
+    let mut buffers: Vec<IntermediateBuffer> =
+        (0..BATCH_SIZE).map(|_| IntermediateBuffer::new()).collect();
     let mut last_cleanup = Instant::now();
 
     loop {
@@ -479,10 +506,6 @@ fn classify_packet(
 
     let src_ip = ipv4.header().source_addr();
     let dst_ip = ipv4.header().destination_addr();
-    if is_bypass_ipv4(src_ip) || is_bypass_ipv4(dst_ip) {
-        return PacketDecision::PassThrough;
-    }
-
     let (proto, src_port, dst_port, tcp_fin_or_rst) = match parsed.transport {
         Some(TransportSlice::Tcp(tcp)) => (
             Proto::Tcp,
@@ -496,13 +519,29 @@ fn classify_packet(
         _ => return PacketDecision::PassThrough,
     };
 
+    let absolute_bypass = |ip: Ipv4Addr| {
+        ip.is_loopback() || ip.is_multicast() || ip.is_broadcast() || ip.is_unspecified()
+    };
+    if absolute_bypass(src_ip) || absolute_bypass(dst_ip) || src_port == 5353 || dst_port == 5353 {
+        return PacketDecision::PassThrough;
+    }
+    let is_dns = proto == Proto::Udp
+        && if on_send {
+            dst_port == 53
+        } else {
+            src_port == 53
+        };
+    if !is_dns && (is_bypass_ipv4(src_ip) || is_bypass_ipv4(dst_ip)) {
+        return PacketDecision::PassThrough;
+    }
+
     let (local_port, remote_ip, remote_port) = if on_send {
         (src_port, dst_ip, dst_port)
     } else {
         (dst_port, src_ip, src_port)
     };
 
-    if let Some(owner) = state.process_table.lookup_port(proto, local_port) {
+    if !is_dns && let Some(owner) = state.process_table.lookup_port(proto, local_port) {
         if tcp_fin_or_rst {
             state.process_table.invalidate_port(proto, local_port);
         }
@@ -525,8 +564,12 @@ fn classify_packet(
     };
 
     if pending_tx.try_send(pending).is_err() {
-        // Если очередь переполнена — не роняем пакет
-        return PacketDecision::PassThrough;
+        // An unclassified DNS query must not escape directly under load.
+        return if is_dns && on_send {
+            PacketDecision::Deferred
+        } else {
+            PacketDecision::PassThrough
+        };
     }
 
     PacketDecision::Deferred
@@ -570,6 +613,7 @@ fn run_pending_worker(
     ndis: Arc<SharedNdisapi>,
     pending_rx: Receiver<PendingPacket>,
     log_throttle: Arc<DashMap<(u32, Ipv4Addr, u16), Instant>>,
+    dns_tx: Sender<(PendingPacket, Option<PortOwner>)>,
 ) {
     while let Ok(first) = pending_rx.recv() {
         let mut batch = vec![first];
@@ -584,17 +628,30 @@ fn run_pending_worker(
         let mihomo_pid = state.mihomo.snapshot().pid;
 
         for pkt in batch {
-            let owner = if let Some(found) = state.process_table.lookup_port(pkt.proto, pkt.local_port)
+            let owner = if let Some(found) =
+                state.process_table.lookup_port(pkt.proto, pkt.local_port)
             {
                 Some(found)
             } else {
-                state.process_table.refresh_and_resolve(
-                    pkt.proto,
-                    pkt.local_port,
-                    &cfg,
-                    mihomo_pid,
-                )
+                state
+                    .process_table
+                    .refresh_and_resolve(pkt.proto, pkt.local_port, &cfg, mihomo_pid)
             };
+
+            if pkt.proto == Proto::Udp && pkt.remote_port == 53 {
+                match dns_tx.try_send((pkt, owner)) {
+                    Ok(()) => continue,
+                    Err(e) => {
+                        let (pkt, owner) = e.into_inner();
+                        if !pkt.on_send
+                            || dns_owner_action(owner.as_ref()) != Some(RuleAction::Proxy)
+                        {
+                            reinject_packet(&ndis, &pkt, &pkt.data, pkt.on_send);
+                        }
+                        continue;
+                    }
+                }
+            }
 
             if let Some(o) = &owner {
                 log_if_proxy(
@@ -607,25 +664,136 @@ fn run_pending_worker(
                 );
             }
 
-            let ad_handle = unsafe { std::mem::transmute(pkt.adapter_handle_raw) };
-            let mut ibuf = IntermediateBuffer::new();
-            ibuf.device_flags = if pkt.on_send {
-                DirectionFlags::PACKET_FLAG_ON_SEND
-            } else {
-                DirectionFlags::PACKET_FLAG_ON_RECEIVE
-            };
-            ibuf.set_length(pkt.data.len() as u32);
-            let dst = ibuf.get_data_mut();
-            let copy_len = dst.len().min(pkt.data.len());
-            dst[..copy_len].copy_from_slice(&pkt.data[..copy_len]);
-            ibuf.set_length(copy_len as u32);
-            let mut req = EthMRequest::<1>::new(ad_handle);
-            let _ = req.push(&ibuf);
-            if pkt.on_send {
-                let _ = ndis.send_packets_to_adapter(&req);
-            } else {
-                let _ = ndis.send_packets_to_mstcp(&req);
-            }
+            reinject_packet(&ndis, &pkt, &pkt.data, pkt.on_send);
         }
+    }
+}
+
+// MVP-3B will replace this with attribution of the DNS Client service request.
+fn dns_owner_action(owner: Option<&PortOwner>) -> Option<RuleAction> {
+    let owner = owner?;
+    if owner.is_mihomo || owner.exe_name.eq_ignore_ascii_case("svchost.exe") {
+        return None;
+    }
+    Some(owner.action)
+}
+
+fn run_dns_worker(
+    state: Arc<AppState>,
+    ndis: Arc<SharedNdisapi>,
+    rx: Receiver<(PendingPacket, Option<PortOwner>)>,
+) {
+    use hickory_proto::op::{Message, MessageType, ResponseCode};
+    use hickory_proto::rr::RecordType;
+    let cache = dns::DnsCache::new(state.config.load().dns.cache_max_entries);
+    while let Ok((pkt, owner)) = rx.recv() {
+        if !state.enabled.load(Ordering::Relaxed) {
+            reinject_packet(&ndis, &pkt, &pkt.data, pkt.on_send);
+            continue;
+        }
+        if owner.as_ref().is_some_and(|o| o.is_mihomo) {
+            reinject_packet(&ndis, &pkt, &pkt.data, pkt.on_send);
+            continue;
+        }
+        if pkt.on_send && owner.is_none() {
+            continue;
+        }
+        let action = dns_owner_action(owner.as_ref());
+        let Some(layout) = dns::parse_udp_dns_frame(&pkt.data) else {
+            if !pkt.on_send || dns_owner_action(owner.as_ref()) != Some(RuleAction::Proxy) {
+                reinject_packet(&ndis, &pkt, &pkt.data, pkt.on_send);
+            }
+            continue;
+        };
+        let Some(payload) = layout.payload(&pkt.data) else {
+            continue;
+        };
+        if !pkt.on_send {
+            if let Ok(message) = Message::from_vec(payload) {
+                if message.metadata.message_type == MessageType::Response {
+                    if let Some(key) = dns::CacheKey::from_message(&message) {
+                        cache.insert(RuleAction::Direct, key, message, Instant::now());
+                    }
+                    let mut data = pkt.data.clone();
+                    if dns::patch_ttl_to_one_and_recalc(&mut data) {
+                        reinject_packet(&ndis, &pkt, &data, false);
+                        continue;
+                    }
+                }
+            }
+            reinject_packet(&ndis, &pkt, &pkt.data, false);
+            continue;
+        }
+        if action != Some(RuleAction::Proxy) {
+            reinject_packet(&ndis, &pkt, &pkt.data, true);
+            continue;
+        }
+        let Some(info) = dns::parse_query(payload) else {
+            continue;
+        };
+        cache.set_max_entries(state.config.load().dns.cache_max_entries);
+        let response = if info.qtype == RecordType::AAAA || info.qtype == RecordType::HTTPS {
+            dns::build_empty_response(&info, ResponseCode::NoError)
+        } else if let Some(message) =
+            cache.get(RuleAction::Proxy, &info.cache_key(), Instant::now())
+        {
+            dns::build_response_from_cache(&info, &message)
+        } else {
+            let resolve = || -> anyhow::Result<Vec<u8>> {
+                let port = state
+                    .mihomo
+                    .snapshot()
+                    .socks_port
+                    .ok_or_else(|| anyhow::anyhow!("Mihomo SOCKS unavailable"))?;
+                let query = dns::build_upstream_query(payload)?;
+                let bytes = dns::resolve_via_socks5_tcp(
+                    port,
+                    state.config.load().dns.proxy_upstream,
+                    &query,
+                )?;
+                let message = Message::from_vec(&bytes)?;
+                if message.metadata.message_type != MessageType::Response
+                    || message.metadata.id != info.id
+                    || dns::CacheKey::from_message(&message) != Some(info.cache_key())
+                {
+                    anyhow::bail!("DNS upstream response does not match query");
+                }
+                cache.insert(
+                    RuleAction::Proxy,
+                    info.cache_key(),
+                    message.clone(),
+                    Instant::now(),
+                );
+                dns::build_response_from_upstream(&info, &message)
+            };
+            resolve().or_else(|_| dns::build_empty_response(&info, ResponseCode::ServFail))
+        };
+        if let Ok(frame) =
+            response.and_then(|response| dns::build_dns_response_frame(&pkt.data, &response))
+        {
+            reinject_packet(&ndis, &pkt, &frame, false);
+        }
+    }
+}
+
+fn reinject_packet(ndis: &SharedNdisapi, pkt: &PendingPacket, data: &[u8], on_send: bool) {
+    let ad_handle = unsafe { std::mem::transmute(pkt.adapter_handle_raw) };
+    let mut ibuf = IntermediateBuffer::new();
+    ibuf.device_flags = if on_send {
+        DirectionFlags::PACKET_FLAG_ON_SEND
+    } else {
+        DirectionFlags::PACKET_FLAG_ON_RECEIVE
+    };
+    ibuf.set_length(data.len() as u32);
+    let dst = ibuf.get_data_mut();
+    let copy_len = dst.len().min(data.len());
+    dst[..copy_len].copy_from_slice(&data[..copy_len]);
+    ibuf.set_length(copy_len as u32);
+    let mut req = EthMRequest::<1>::new(ad_handle);
+    let _ = req.push(&ibuf);
+    if on_send {
+        let _ = ndis.send_packets_to_adapter(&req);
+    } else {
+        let _ = ndis.send_packets_to_mstcp(&req);
     }
 }

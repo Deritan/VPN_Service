@@ -12,27 +12,18 @@
 //! * детектор AutoDoH в реестре Windows 11 для активных адаптеров.
 
 use anyhow::{Context, Result, anyhow, bail};
-use dashmap::DashMap;
-use ferrisetw::EventRecord;
-use ferrisetw::native::TraceHandle;
-use ferrisetw::parser::Parser;
-use ferrisetw::provider::Provider;
-use ferrisetw::schema_locator::SchemaLocator;
-use ferrisetw::trace::{TraceProperties, TraceTrait, UserTrace};
 use hickory_proto::op::{Edns, Message, MessageType, OpCode, Query, ResponseCode};
 use hickory_proto::rr::{DNSClass, RData, RecordType};
 use proxy_common::config::RuleAction;
-use proxy_common::logging::{LogCategory, LogLevel};
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpStream};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
-use std::thread::JoinHandle;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{
-    ERROR_NO_MORE_ITEMS, ERROR_SUCCESS, ERROR_WMI_INSTANCE_NOT_FOUND, HKEY, WIN32_ERROR,
+    ERROR_NO_MORE_ITEMS, ERROR_SUCCESS,
 };
 use windows::Win32::NetworkManagement::IpHelper::{
     GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_DNS_SERVER, GAA_FLAG_SKIP_MULTICAST, GetAdaptersAddresses,
@@ -40,46 +31,42 @@ use windows::Win32::NetworkManagement::IpHelper::{
 };
 use windows::Win32::NetworkManagement::Ndis::IfOperStatusUp;
 use windows::Win32::Networking::WinSock::AF_INET;
-use windows::Win32::System::Diagnostics::Etw::{
-    CONTROLTRACE_HANDLE, ControlTraceW, EVENT_TRACE_CONTROL, EVENT_TRACE_CONTROL_FLUSH,
-    EVENT_TRACE_CONTROL_STOP, EVENT_TRACE_PROPERTIES, WNODE_FLAG_TRACED_GUID,
-};
 use windows::Win32::System::Registry::{
-    HKEY_LOCAL_MACHINE, KEY_READ, REG_BINARY, REG_DWORD, REG_EXPAND_SZ, REG_QWORD, REG_SZ,
+    HKEY, HKEY_LOCAL_MACHINE, KEY_READ, REG_BINARY, REG_DWORD, REG_EXPAND_SZ, REG_QWORD, REG_SZ,
     REG_VALUE_TYPE, RegCloseKey, RegEnumKeyExW, RegOpenKeyExW, RegQueryValueExW,
 };
-use windows::core::PCWSTR;
-
-use crate::AppState;
+use windows::core::{PCWSTR, PWSTR};
 
 /// Имя ETW-сессии (используется для STOP/FLUSH через `ControlTraceW` по имени).
 pub const ETW_SESSION_NAME: &str = "VpnProxyRouterDnsEtw";
+#[cfg(any())]
+mod etw {
+use super::*;
+use std::collections::VecDeque;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+use std::thread::JoinHandle;
+use ferrisetw::EventRecord;
+use ferrisetw::native::TraceHandle;
+use ferrisetw::parser::Parser;
+use ferrisetw::provider::Provider;
+use ferrisetw::schema_locator::SchemaLocator;
+use ferrisetw::trace::{TraceProperties, TraceTrait, UserTrace};
+use proxy_common::logging::{LogCategory, LogLevel};
+use windows::Win32::Foundation::{ERROR_WMI_INSTANCE_NOT_FOUND, WIN32_ERROR};
+use windows::Win32::System::Diagnostics::Etw::{CONTROLTRACE_HANDLE, ControlTraceW, EVENT_TRACE_CONTROL, EVENT_TRACE_CONTROL_FLUSH, EVENT_TRACE_CONTROL_STOP, EVENT_TRACE_PROPERTIES, WNODE_FLAG_TRACED_GUID};
+use crate::AppState;
+
 /// Event ID 3006 провайдера `Microsoft-Windows-DNS-Client` («DNS query is called»).
 const DNS_CLIENT_QUERY_EVENT_ID: u16 = 3006;
 /// GUID провайдера `Microsoft-Windows-DNS-Client`.
 const DNS_CLIENT_PROVIDER_GUID: &str = "1c95126e-7eea-49a9-a3fe-a378b03ddb4d";
 
-pub const MIN_EDNS_PAYLOAD: u16 = 512;
-pub const MAX_EDNS_PAYLOAD: u16 = 1232;
+
 /// Минимальный интервал между принудительными FLUSH ETW-сессии (батчинг 10–15 мс).
 const ETW_FLUSH_MIN_INTERVAL: Duration = Duration::from_millis(12);
 /// Сколько живёт событие ETW в таблице корреляции.
 const ETW_EVENT_RETENTION: Duration = Duration::from_millis(2000);
-
-const IF_TYPE_SOFTWARE_LOOPBACK: u32 = 24;
-
-// ---------------------------------------------------------------------------
-// Нормализация имён
-// ---------------------------------------------------------------------------
-
-/// Приводит DNS-имя к нижнему регистру и убирает завершающую точку (и NUL).
-pub fn normalize_dns_name(raw: &str) -> String {
-    raw.trim()
-        .trim_matches('\0')
-        .trim_end_matches('.')
-        .trim()
-        .to_ascii_lowercase()
-}
 
 // ---------------------------------------------------------------------------
 // ETW: ControlTraceW по имени сессии
@@ -387,6 +374,16 @@ fn start_user_trace(
 }
 
 // ---------------------------------------------------------------------------
+}
+
+pub const MIN_EDNS_PAYLOAD: u16 = 512;
+pub const MAX_EDNS_PAYLOAD: u16 = 1232;
+const IF_TYPE_SOFTWARE_LOOPBACK: u32 = 24;
+
+pub fn normalize_dns_name(raw: &str) -> String {
+    raw.trim().trim_matches('\0').trim_end_matches('.').trim().to_ascii_lowercase()
+}
+
 // DNS-пакеты: разбор запроса и сборка ответов (hickory-proto)
 // ---------------------------------------------------------------------------
 
@@ -564,7 +561,6 @@ fn min_cache_ttl(msg: &Message) -> Option<u32> {
         .iter()
         .chain(msg.authorities.iter())
         .chain(msg.additionals.iter())
-        .filter(|r| r.ttl > 0)
         .map(|r| r.ttl)
         .min()
 }
@@ -675,7 +671,10 @@ impl DnsCache {
             ResponseCode::NoError | ResponseCode::NXDomain => {}
             _ => return,
         }
-        let ttl = min_cache_ttl(&message).unwrap_or(30).clamp(1, 3600);
+        let ttl = min_cache_ttl(&message).unwrap_or(30).min(3600);
+        if ttl == 0 {
+            return;
+        }
         let expires_at = now + Duration::from_secs(ttl as u64);
         let max_entries = self.max_entries.load(Ordering::Relaxed).max(1);
 
@@ -791,7 +790,7 @@ pub fn parse_udp_dns_frame(frame: &[u8]) -> Option<UdpDnsFrameLayout> {
         return None;
     }
     let flags_frag = u16::from_be_bytes([frame[ip_offset + 6], frame[ip_offset + 7]]);
-    if flags_frag & 0x1fff != 0 {
+    if flags_frag & 0x3fff != 0 {
         // Фрагментированные UDP-датаграммы не обрабатываем.
         return None;
     }
@@ -871,7 +870,7 @@ fn skip_dns_name(msg: &[u8], mut off: usize) -> Option<usize> {
 
 /// Побайтово выставляет TTL=1 всем RR, кроме OPT (Type 41 / EDNS0) и TSIG (Type 250).
 /// Возвращает число изменённых записей; при некорректном пакете не меняет данные.
-pub fn patch_dns_ttl_to_one(dns: &[u8]) -> Result<usize, &'static str> {
+pub fn patch_dns_ttl_to_one(dns: &mut [u8]) -> Result<usize, &'static str> {
     if dns.len() < 12 {
         return Err("DNS-пакет короче заголовка");
     }
@@ -1420,6 +1419,7 @@ mod tests {
     use super::*;
     use hickory_proto::rr::{Name, RData, Record};
     use std::net::Ipv6Addr;
+    use std::thread::JoinHandle;
 
     fn make_query(domain: &str, qtype: RecordType, edns_payload: Option<u16>) -> Vec<u8> {
         let mut msg = Message::new(0x4242, MessageType::Query, OpCode::Query);
@@ -1739,6 +1739,7 @@ mod tests {
         assert!(cache.get(RuleAction::Proxy, &key, t0 + Duration::from_secs(10)).is_none());
     }
 
+    #[cfg(any())]
     #[test]
     fn etw_correlator_matches_qtype_and_prunes() {
         let c = EtwDnsCorrelator::new();

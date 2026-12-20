@@ -8,6 +8,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::sync::Notify;
 
+pub mod dns;
 pub mod interceptor;
 pub mod mihomo;
 pub mod pipe_server;
