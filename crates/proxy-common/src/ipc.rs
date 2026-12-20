@@ -6,6 +6,9 @@ use serde::{Deserialize, Serialize};
 pub enum IpcRequest {
     GetStatus,
     GetControllerInfo,
+    GetSubscription,
+    UpdateSubscriptionSettings { url: String, auto_update_hours: u32 },
+    RefreshSubscription,
     SetEnabled { enabled: bool },
     ReloadConfig,
     GetRules,
@@ -21,12 +24,31 @@ pub enum IpcRequest {
 pub enum IpcResponse {
     Status(ServiceStatus),
     ControllerInfo(ControllerInfo),
+    SubscriptionStatus(SubscriptionStatus),
     Ok,
     Error(String),
     Logs(Vec<LogEntry>),
     Rules(RulesConfig),
     RunningProcesses(Vec<RunningProcess>),
     Adapters(Vec<AdapterInfo>),
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SubscriptionStatus {
+    pub url: String,
+    pub auto_update_hours: u32,
+    pub last_updated_unix: u64,
+    pub updating: bool,
+    pub last_error: Option<String>,
+    pub user_info: Option<SubscriptionUserInfo>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SubscriptionUserInfo {
+    pub upload: Option<u64>,
+    pub download: Option<u64>,
+    pub total: Option<u64>,
+    pub expire: Option<u64>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -81,6 +103,33 @@ pub struct ServiceStatus {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn subscription_ipc_roundtrip() {
+        let requests = [
+            IpcRequest::GetSubscription,
+            IpcRequest::UpdateSubscriptionSettings { url: "https://example.com/sub".into(), auto_update_hours: 12 },
+            IpcRequest::RefreshSubscription,
+        ];
+        for request in requests {
+            let encoded = serde_json::to_string(&request).unwrap();
+            let decoded: IpcRequest = serde_json::from_str(&encoded).unwrap();
+            assert_eq!(serde_json::to_string(&decoded).unwrap(), encoded);
+        }
+        let status = SubscriptionStatus {
+            url: "https://example.com/sub".into(),
+            auto_update_hours: 12,
+            last_updated_unix: 123,
+            updating: true,
+            last_error: None,
+            user_info: Some(SubscriptionUserInfo { upload: Some(10), download: None, total: Some(100), expire: None }),
+        };
+        let encoded = serde_json::to_string(&IpcResponse::SubscriptionStatus(status.clone())).unwrap();
+        match serde_json::from_str::<IpcResponse>(&encoded).unwrap() {
+            IpcResponse::SubscriptionStatus(decoded) => assert_eq!(decoded, status),
+            _ => panic!("unexpected response"),
+        }
+    }
 
     #[test]
     fn controller_info_debug_redacts_secret() {

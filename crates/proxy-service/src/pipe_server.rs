@@ -109,6 +109,10 @@ async fn handle_client(pipe: NamedPipeServer, state: Arc<AppState>) -> Result<()
         }
 
         let response = match serde_json::from_str::<IpcRequest>(&line) {
+            Ok(IpcRequest::RefreshSubscription) => match crate::subscription::refresh_subscription(&state).await {
+                Ok(()) => IpcResponse::Ok,
+                Err(error) => IpcResponse::Error(format!("Subscription refresh failed: {error:#}")),
+            },
             Ok(req) => process_request(req, &state),
             Err(e) => IpcResponse::Error(format!("Некорректный JSON запрос: {e}")),
         };
@@ -199,6 +203,30 @@ mod tests {
     }
 
     #[test]
+    fn subscription_settings_preserve_relative_paths_and_other_sections() {
+        let dir = std::env::temp_dir().join(format!("vpn-subscription-settings-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+        let mut original = AppConfig::default();
+        original.mihomo.exe_path = r"mihomo\mihomo.exe".into();
+        original.mihomo.config_path = r"mihomo\config.yaml".into();
+        original.mihomo.working_dir = Some("mihomo".into());
+        original.save(&path).unwrap();
+        let state = AppState::new(path.clone(), original.clone());
+        let response = process_request(IpcRequest::UpdateSubscriptionSettings { url: "https://example.com/sub".into(), auto_update_hours: 12 }, &state);
+        assert!(matches!(response, IpcResponse::Ok), "{response:?}");
+        let disk = AppConfig::load(&path).unwrap();
+        assert_eq!(disk.subscription.url, "https://example.com/sub");
+        assert_eq!(disk.subscription.auto_update_hours, 12);
+        assert_eq!(disk.mihomo.exe_path, original.mihomo.exe_path);
+        assert_eq!(disk.mihomo.config_path, original.mihomo.config_path);
+        assert_eq!(disk.mihomo.working_dir, original.mihomo.working_dir);
+        assert_eq!(disk.pipe_name, original.pipe_name);
+        assert_eq!(disk.dns.proxy_upstream, original.dns.proxy_upstream);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn update_adapters_preserves_other_settings() {
         let dir = std::env::temp_dir().join(format!("vpn-adapters-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -272,7 +300,7 @@ mod tests {
     }
 }
 
-fn reject_reparse_point(path: &Path) -> Result<()> {
+pub(crate) fn reject_reparse_point(path: &Path) -> Result<()> {
     match std::fs::symlink_metadata(path) {
         Ok(metadata) if metadata.file_type().is_symlink() || metadata.file_attributes() & 0x0400 != 0 => {
             anyhow::bail!("refusing reparse point: {}", path.display())
@@ -283,7 +311,7 @@ fn reject_reparse_point(path: &Path) -> Result<()> {
     }
 }
 
-fn persist_config(path: &Path, config: &AppConfig) -> Result<()> {
+pub(crate) fn persist_config(path: &Path, config: &AppConfig) -> Result<()> {
     let path = std::path::absolute(path).context("resolve_path")?;
     reject_reparse_point(&path).context("check_reparse target")?;
     config.validate().context("validate_config")?;
@@ -367,6 +395,21 @@ fn process_request(req: IpcRequest, state: &AppState) -> IpcResponse {
             Err(error) => IpcResponse::Error(format!("Controller info unavailable: {error:#}")),
         },
         IpcRequest::GetStatus => IpcResponse::Status(state.status()),
+        IpcRequest::GetSubscription => IpcResponse::SubscriptionStatus(state.subscription.status(&state.config.load().subscription)),
+        IpcRequest::UpdateSubscriptionSettings { url, auto_update_hours } => {
+            let _guard = state.config_update_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let mut config = (**state.config.load()).clone();
+            if config.subscription.url != url {
+                config.subscription.last_updated_unix = 0;
+            }
+            config.subscription.url = url;
+            config.subscription.auto_update_hours = auto_update_hours;
+            match persist_config(&state.config_path, &config) {
+                Ok(()) => { state.config.store(Arc::new(config)); IpcResponse::Ok }
+                Err(e) => IpcResponse::Error(format!("Ошибка сохранения подписки: {e:#}")),
+            }
+        }
+        IpcRequest::RefreshSubscription => IpcResponse::Error("Subscription refresh requires asynchronous handling".into()),
         IpcRequest::SetEnabled { enabled } => {
             let _guard = state.config_update_lock.lock().unwrap_or_else(|e| e.into_inner());
             let mut config = (**state.config.load()).clone();

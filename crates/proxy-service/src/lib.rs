@@ -17,6 +17,7 @@ pub mod pipe_server;
 pub mod process_table;
 pub mod service;
 pub mod stack;
+pub mod subscription;
 pub mod udp;
 
 pub struct AppState {
@@ -26,6 +27,7 @@ pub struct AppState {
     pub enabled: AtomicBool,
     pub logs: RingLogBuffer,
     pub mihomo: Arc<mihomo::MihomoManager>,
+    pub subscription: subscription::SubscriptionManager,
     pub process_table: Arc<process_table::ProcessTable>,
     pub auto_doh_warning: std::sync::Mutex<Option<String>>,
     pub dns_correlator: Arc<dns_etw::EtwDnsCorrelator>,
@@ -46,6 +48,7 @@ impl AppState {
             enabled,
             logs,
             mihomo,
+            subscription: subscription::SubscriptionManager::default(),
             process_table,
             auto_doh_warning: std::sync::Mutex::new(None),
             dns_correlator: Arc::new(dns_etw::EtwDnsCorrelator::new()),
@@ -139,6 +142,11 @@ pub async fn run_core(state: Arc<AppState>) -> Result<()> {
         mihomo::run_supervisor(mihomo_state).await;
     });
 
+    let subscription_state = Arc::clone(&state);
+    let subscription_task = tokio::spawn(async move {
+        subscription::run_auto_update(subscription_state).await;
+    });
+
     let pipe_state = Arc::clone(&state);
     let pipe_task = tokio::spawn(async move {
         if let Err(e) = pipe_server::run_pipe_server(pipe_state.clone()).await {
@@ -202,6 +210,7 @@ pub async fn run_core(state: Arc<AppState>) -> Result<()> {
     }
     state.mihomo.stop();
     doh_task.abort();
+    subscription_task.abort();
     mihomo_task.abort();
     pipe_task.abort();
 

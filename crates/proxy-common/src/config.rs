@@ -29,6 +29,8 @@ pub struct AppConfig {
     pub rules: RulesConfig,
     #[serde(default)]
     pub dns: DnsConfig,
+    #[serde(default)]
+    pub subscription: SubscriptionConfig,
 }
 
 fn default_enabled() -> bool {
@@ -48,7 +50,44 @@ impl Default for AppConfig {
             mihomo: MihomoConfig::default(),
             rules: RulesConfig::default(),
             dns: DnsConfig::default(),
+            subscription: SubscriptionConfig::default(),
         }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct SubscriptionConfig {
+    pub url: String,
+    pub auto_update_hours: u32,
+    pub last_updated_unix: u64,
+    pub user_agent: String,
+}
+
+impl Default for SubscriptionConfig {
+    fn default() -> Self {
+        Self {
+            url: String::new(),
+            auto_update_hours: 0,
+            last_updated_unix: 0,
+            user_agent: "clash.meta".into(),
+        }
+    }
+}
+
+impl SubscriptionConfig {
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        if !self.url.is_empty() {
+            let valid = url::Url::parse(&self.url).is_ok_and(|url| {
+                matches!(url.scheme(), "http" | "https") && url.host().is_some()
+            });
+            if !valid {
+                return Err(ConfigError::Validation(
+                    "subscription.url must be empty or an HTTP(S) URL with a host".into(),
+                ));
+            }
+        }
+        Ok(())
     }
 }
 
@@ -195,6 +234,7 @@ impl AppConfig {
     }
 
     pub fn validate(&self) -> Result<(), ConfigError> {
+        self.subscription.validate()?;
         if !self.pipe_name.starts_with(r"\\.\pipe\") {
             return Err(ConfigError::Validation(
                 "pipe_name должен начинаться с \\\\.\\pipe\\".into(),
@@ -237,6 +277,27 @@ impl AppConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn subscription_defaults_roundtrip_and_url_validation() {
+        let mut config: AppConfig = toml::from_str("").unwrap();
+        assert_eq!(config.subscription, SubscriptionConfig::default());
+        assert_eq!(config.subscription.user_agent, "clash.meta");
+        let partial: SubscriptionConfig = toml::from_str("url = 'https://example.com/sub' ").unwrap();
+        assert_eq!(partial.auto_update_hours, 0);
+        assert_eq!(partial.last_updated_unix, 0);
+        assert_eq!(partial.user_agent, "clash.meta");
+        for url in ["", "http://example.com/path", "https://example.com/sub?token=abc", "https://[::1]/"] {
+            config.subscription.url = url.into();
+            assert!(config.validate().is_ok(), "{url}");
+            let decoded: AppConfig = toml::from_str(&toml::to_string(&config).unwrap()).unwrap();
+            assert_eq!(decoded.subscription, config.subscription);
+        }
+        for url in ["not a url", "ftp://example.com", "file:///config.yaml", "http://", "https://:443/"] {
+            config.subscription.url = url.into();
+            assert!(config.validate().is_err(), "{url}");
+        }
+    }
 
     #[test]
     fn controller_configuration_validation_and_roundtrip() {

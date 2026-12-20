@@ -16,6 +16,10 @@ auto_restart = true
 restart_backoff_ms = 1000
 max_restart_backoff_ms = 30000
 
+[subscription]
+url = ""
+auto_update_hours = 0
+
 [rules]
 inherit_children = true
 # Примеры правил:

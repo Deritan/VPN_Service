@@ -194,7 +194,7 @@ pub fn validate_mihomo_yaml(config_path: &Path) -> Result<u16> {
     Ok(port)
 }
 
-fn resolve_mihomo_paths(cfg: &MihomoConfig, app_config_path: &Path) -> Result<MihomoConfig> {
+pub(crate) fn resolve_mihomo_paths(cfg: &MihomoConfig, app_config_path: &Path) -> Result<MihomoConfig> {
     let config_path = if app_config_path.is_absolute() {
         app_config_path.to_path_buf()
     } else {
@@ -238,8 +238,40 @@ fn generate_runtime_yaml(cfg: &MihomoConfig) -> Result<PathBuf> {
         bail!("Runtime Mihomo configuration must not overwrite the source configuration");
     }
     let raw = std::fs::read_to_string(source)?;
-    let mut yaml: serde_yaml_ng::Value = serde_yaml_ng::from_str(&raw)?;
+    let parsed: serde_yaml_ng::Value = serde_yaml_ng::from_str(&raw)?;
+    let map = parsed.as_mapping().context("Mihomo configuration must be a YAML mapping")?;
+    let socks_port = validate_mihomo_yaml(&runtime).ok().or_else(|| ["socks-port", "mixed-port"].iter().find_map(|name| {
+        map.get(serde_yaml_ng::Value::String((*name).into())).and_then(|v| v.as_u64()).and_then(|v| u16::try_from(v).ok()).filter(|&v| v != 0)
+    })).unwrap_or(7891);
+    let yaml = sanitize_runtime_yaml(&raw, cfg, socks_port)?;
+    // Unlink an existing runtime file first, so even a hard link cannot overwrite the source.
+    match std::fs::remove_file(&runtime) {
+        Ok(()) => {},
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {},
+        Err(e) => return Err(e).with_context(|| format!("Failed to remove {}", runtime.display())),
+    }
+    use std::io::Write;
+    let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(&runtime)
+        .with_context(|| format!("Failed to create {}", runtime.display()))?;
+    file.write_all(yaml.as_bytes())?;
+    Ok(runtime)
+}
+
+/// Generate the runtime configuration without reading or writing files.
+pub(crate) fn sanitize_runtime_yaml(raw: &str, cfg: &MihomoConfig, socks_port: u16) -> Result<String> {
+    if socks_port == 0 {
+        bail!("SOCKS port must be nonzero");
+    }
+    let mut yaml: serde_yaml_ng::Value = serde_yaml_ng::from_str(raw)?;
     let map = yaml.as_mapping_mut().context("Mihomo configuration must be a YAML mapping")?;
+    if map.is_empty() {
+        bail!("Mihomo configuration must not be empty");
+    }
+    let key = |s: &str| serde_yaml_ng::Value::String(s.to_owned());
+    for name in ["port", "mixed-port", "redir-port", "tproxy-port", "listeners", "external-ui-url", "external-ui-name", "external-controller-unix", "external-controller-pipe", "external-controller-tls"] {
+        map.remove(key(name));
+    }
+    map.insert(key("socks-port"), serde_yaml_ng::Value::Number(socks_port.into()));
     let port = if cfg.external_controller.is_empty() {
         None
     } else {
@@ -252,7 +284,7 @@ fn generate_runtime_yaml(cfg: &MihomoConfig) -> Result<PathBuf> {
     };
     let key = |s: &str| serde_yaml_ng::Value::String(s.to_owned());
     let controller = &cfg.external_controller;
-    let home = cfg.working_dir.as_deref().or_else(|| source.parent()).context("Mihomo config has no parent directory")?;
+    let home = cfg.working_dir.as_deref().or_else(|| cfg.config_path.parent()).context("Mihomo config has no parent directory")?;
     let ui = (!cfg.external_ui.is_empty()).then(|| PathBuf::from(&cfg.external_ui)).map(|path| if path.is_absolute() { path } else { home.join(path) });
     let ui = ui.as_deref().map(|path| path.to_str().context("UI path is not valid Unicode")).transpose()?.unwrap_or("");
     map.insert(key("external-controller"), key(&controller));
@@ -269,17 +301,7 @@ fn generate_runtime_yaml(cfg: &MihomoConfig) -> Result<PathBuf> {
     cors.insert(key("allow-origins"), serde_yaml_ng::Value::Sequence(origins));
     cors.insert(key("allow-private-network"), serde_yaml_ng::Value::Bool(false));
     map.insert(key("external-controller-cors"), serde_yaml_ng::Value::Mapping(cors));
-    // Unlink an existing runtime file first, so even a hard link cannot overwrite the source.
-    match std::fs::remove_file(&runtime) {
-        Ok(()) => {},
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {},
-        Err(e) => return Err(e).with_context(|| format!("Failed to remove {}", runtime.display())),
-    }
-    use std::io::Write;
-    let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(&runtime)
-        .with_context(|| format!("Failed to create {}", runtime.display()))?;
-    file.write_all(serde_yaml_ng::to_string(&yaml)?.as_bytes())?;
-    Ok(runtime)
+    Ok(serde_yaml_ng::to_string(&yaml)?)
 }
 
 fn mihomo_command(cfg: &MihomoConfig, runtime_path: &Path) -> Result<Command> {
@@ -326,7 +348,11 @@ pub async fn run_supervisor(state: Arc<AppState>) {
     loop {
         let cfg = state.config.load().mihomo.clone();
 
-        match spawn_mihomo(&cfg, &state.config_path, &state.mihomo) {
+        let spawn_result = {
+            let _guard = state.config_update_lock.lock().unwrap_or_else(|e| e.into_inner());
+            spawn_mihomo(&cfg, &state.config_path, &state.mihomo)
+        };
+        match spawn_result {
             Ok((pid, socks_port)) => {
                 backoff_ms = cfg.restart_backoff_ms;
                 if let Ok(mut st) = state.mihomo.state.lock() {
@@ -435,6 +461,32 @@ pub async fn run_supervisor(state: Arc<AppState>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sanitizer_selects_socks_and_removes_other_listeners() {
+        let cfg = MihomoConfig { controller_secret: "test-secret".into(), ..MihomoConfig::default() };
+        let raw = "socks-port: 10808\nmixed-port: 10809\nport: 7890\nredir-port: 7891\ntproxy-port: 7892\nlisteners: [{name: other}]\nexternal-ui-url: https://example.com/ui\nexternal-ui-name: other\nexternal-controller-unix: /tmp/controller\nexternal-controller-pipe: pipe\nexternal-controller-tls: '0.0.0.0:9443'\nrules: [MATCH,DIRECT]\n";
+        let output = sanitize_runtime_yaml(raw, &cfg, 10808).unwrap();
+        let yaml: serde_yaml_ng::Value = serde_yaml_ng::from_str(&output).unwrap();
+        assert_eq!(yaml["socks-port"].as_u64(), Some(10808));
+        for name in ["mixed-port", "port", "redir-port", "tproxy-port", "listeners", "external-ui-url", "external-ui-name", "external-controller-unix", "external-controller-pipe", "external-controller-tls"] {
+            assert!(yaml.get(name).is_none(), "{name} remains");
+        }
+        assert!(yaml.get("rules").is_some());
+        assert_eq!(yaml["tun"]["enable"].as_bool(), Some(false));
+        assert_eq!(yaml["allow-lan"].as_bool(), Some(false));
+    }
+
+    #[test]
+    fn sanitizer_uses_requested_port_and_rejects_invalid_input() {
+        let cfg = MihomoConfig { controller_secret: "test-secret".into(), ..MihomoConfig::default() };
+        let output = sanitize_runtime_yaml("socks-port: 0\nmixed-port: 10809\n", &cfg, 10810).unwrap();
+        let yaml: serde_yaml_ng::Value = serde_yaml_ng::from_str(&output).unwrap();
+        assert_eq!(yaml["socks-port"].as_u64(), Some(10810));
+        assert!(sanitize_runtime_yaml("{}", &cfg, 0).is_err());
+        assert!(sanitize_runtime_yaml("{}", &cfg, 10810).is_err());
+        assert!(sanitize_runtime_yaml("[]", &cfg, 10810).is_err());
+    }
 
     #[test]
     fn resolve_paths_relative_to_app_config_without_mutating_it() {
