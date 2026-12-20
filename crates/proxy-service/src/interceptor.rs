@@ -1188,6 +1188,26 @@ mod dns_attribution_tests {
     }
 
     #[test]
+    fn pack_frame_preserves_data_and_rejects_oversized() {
+        for (len, on_send) in [(100, false), (1514, true)] {
+            let data: Vec<u8> = (0..len).map(|n| n as u8).collect();
+            let buf = pack_frame(&data, on_send).unwrap_or_else(|_| panic!("frame rejected"));
+            assert_eq!(buf.get_length() as usize, len);
+            assert_eq!(buf.get_data(), data);
+            assert_eq!(buf.get_device_flags(), if on_send {
+                DirectionFlags::PACKET_FLAG_ON_SEND
+            } else {
+                DirectionFlags::PACKET_FLAG_ON_RECEIVE
+            });
+        }
+        let capacity = IntermediateBuffer::new().buffer.0.len();
+        let max_frame = vec![0x5a; capacity];
+        let buf = pack_frame(&max_frame, false).unwrap_or_else(|_| panic!("maximum frame rejected"));
+        assert_eq!(buf.get_data(), max_frame);
+        assert!(matches!(pack_frame(&vec![0; capacity + 1], false), Err(max_len) if max_len == capacity));
+    }
+
+    #[test]
     fn coalescing_selects_proxy_regardless_of_order() {
         for owners in [
             vec![owner(1, RuleAction::Direct), owner(2, RuleAction::Proxy)],
@@ -1219,12 +1239,11 @@ fn reinject_packet(ndis: &SharedNdisapi, pkt: &PendingPacket, data: &[u8], on_se
     inject_frame(ndis, pkt.adapter_handle_raw, data, on_send);
 }
 
-fn inject_frame(ndis: &SharedNdisapi, adapter_handle_raw: usize, data: &[u8], on_send: bool) {
-    let ad_handle = unsafe { std::mem::transmute(adapter_handle_raw) };
+fn pack_frame(data: &[u8], on_send: bool) -> std::result::Result<IntermediateBuffer, usize> {
     let mut ibuf = IntermediateBuffer::new();
-    if data.len() > ibuf.get_data_mut().len() {
-        tracing::warn!("Dropping oversized Ethernet frame");
-        return;
+    let max_len = ibuf.buffer.0.len();
+    if data.len() > max_len {
+        return Err(max_len);
     }
     ibuf.device_flags = if on_send {
         DirectionFlags::PACKET_FLAG_ON_SEND
@@ -1232,10 +1251,19 @@ fn inject_frame(ndis: &SharedNdisapi, adapter_handle_raw: usize, data: &[u8], on
         DirectionFlags::PACKET_FLAG_ON_RECEIVE
     };
     ibuf.set_length(data.len() as u32);
-    let dst = ibuf.get_data_mut();
-    let copy_len = dst.len().min(data.len());
-    dst[..copy_len].copy_from_slice(&data[..copy_len]);
-    ibuf.set_length(copy_len as u32);
+    ibuf.get_data_mut().copy_from_slice(data);
+    Ok(ibuf)
+}
+
+fn inject_frame(ndis: &SharedNdisapi, adapter_handle_raw: usize, data: &[u8], on_send: bool) {
+    let ibuf = match pack_frame(data, on_send) {
+        Ok(ibuf) => ibuf,
+        Err(max_len) => {
+            tracing::warn!(frame_len = data.len(), max_len, "Dropping oversized Ethernet frame");
+            return;
+        }
+    };
+    let ad_handle = unsafe { std::mem::transmute(adapter_handle_raw) };
     let mut req = EthMRequest::<1>::new(ad_handle);
     let _ = req.push(&ibuf);
     if on_send {
