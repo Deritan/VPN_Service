@@ -8,6 +8,7 @@ A transparent per-process proxy router targeting Windows 11 Pro 24H2 (build 2610
 - `crates/proxy-service`: portable `--console` mode and `VpnProxyRouter` Windows service (LocalSystem); Mihomo job management, process and port attribution, adapter selection, packet interception, ETW DNS attribution, smoltcp TCP and SOCKS5 UDP ASSOCIATE.
 - `crates/proxy-tray`: background tray and on-demand `eframe` window for rules, adapters, logs and service settings.
 - An empty adapter selection means automatic selection. Service management and portable startup require elevation.
+- `[subscription]` configures subscription updates; downloaded YAML is sanitized before Mihomo hot reload via `PUT /configs`.
 - External Controller (`127.0.0.1` + generated `secret` + strict `external-controller-cors`), Zashboard static UI and generated `runtime.config.yaml` are supported for single-user desktop use. `proxy-tray` may retrieve controller metadata (including `secret` for clipboard copy) via `GetControllerInfo` so the local user can open and authenticate in Zashboard without UAC prompts.
 
 ## Hard constraints

@@ -2,7 +2,7 @@ use crate::windows_settings::{self, ServiceStatus as WindowsServiceStatus};
 use anyhow::Result;
 use eframe::egui;
 use proxy_common::config::{RuleAction, RuleEntry, RuleKind, RulesConfig};
-use proxy_common::ipc::{AdapterInfo, ControllerInfo, IpcRequest, IpcResponse, RunningProcess, ServiceStatus};
+use proxy_common::ipc::{AdapterInfo, ControllerInfo, IpcRequest, IpcResponse, RunningProcess, ServiceStatus, SubscriptionStatus, SubscriptionUserInfo};
 use proxy_common::logging::{LogCategory, LogEntry};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant};
@@ -27,6 +27,7 @@ pub fn run_ui_window(pipe_name: String) -> Result<()> {
 
 enum Command {
     Refresh { seq: u64, logs: bool },
+    Status,
     Rules,
     Processes,
     Update(RulesConfig),
@@ -36,6 +37,8 @@ enum Command {
     UpdateAdapters(Vec<String>),
     SystemSettings,
     ControllerInfo,
+    Subscription,
+    SaveSubscription(SubscriptionForm),
     ServiceAction(&'static str),
     Autostart(bool),
 }
@@ -51,6 +54,9 @@ enum Reply {
     SystemSettings(Result<WindowsServiceStatus, String>, Result<bool, String>),
     SystemAction(Result<(), String>),
     ControllerInfo(Result<ControllerInfo, String>),
+    Subscription(Result<SubscriptionStatus, String>),
+    SubscriptionSaved(SubscriptionForm, Result<(), String>),
+    SubscriptionRefreshed(Option<SubscriptionForm>, Result<(), String>),
 }
 
 fn request(client: &PipeClient, request: IpcRequest) -> Result<IpcResponse, String> {
@@ -79,6 +85,7 @@ fn worker(pipe_name: String, commands: Receiver<Command>, replies: Sender<Reply>
                     Reply::Logs(Ok(Vec::new()))
                 }
             }
+            Command::Status => Reply::Status(client.get_status().map_err(|e| format!("{e:#}"))),
             Command::Rules => {
                 Reply::Rules(request(&client, IpcRequest::GetRules).and_then(|response| {
                     match response {
@@ -118,6 +125,14 @@ fn worker(pipe_name: String, commands: Receiver<Command>, replies: Sender<Reply>
                 Reply::AdaptersUpdated(expect_ok(&client, adapter_update_request(adapters)))
             }
             Command::ControllerInfo => Reply::ControllerInfo(client.get_controller_info().map_err(|e| format!("{e:#}"))),
+            Command::Subscription => Reply::Subscription(request(&client, IpcRequest::GetSubscription).and_then(|response| match response {
+                IpcResponse::SubscriptionStatus(status) => Ok(status),
+                _ => Err("Неожиданный ответ службы".into()),
+            })),
+            Command::SaveSubscription(form) => {
+                let result = expect_ok(&client, form.request());
+                Reply::SubscriptionSaved(form, result)
+            }
             Command::SystemSettings => Reply::SystemSettings(
                 windows_settings::service_status().map_err(|e| format!("{e:#}")),
                 windows_settings::autostart_enabled().map_err(|e| format!("{e:#}")),
@@ -205,9 +220,41 @@ impl ActionFilter {
     }
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct SubscriptionForm {
+    url: String,
+    auto_update_hours: u32,
+}
+
+impl SubscriptionForm {
+    fn request(&self) -> IpcRequest {
+        IpcRequest::UpdateSubscriptionSettings { url: self.url.clone(), auto_update_hours: self.auto_update_hours }
+    }
+}
+
+impl From<&SubscriptionStatus> for SubscriptionForm {
+    fn from(status: &SubscriptionStatus) -> Self {
+        Self { url: status.url.clone(), auto_update_hours: status.auto_update_hours }
+    }
+}
+
+fn subscription_dirty(form: &SubscriptionForm, baseline: Option<&SubscriptionForm>) -> bool {
+    baseline.is_some_and(|baseline| form != baseline)
+}
+
 struct ProxyUiApp {
     commands: Sender<Command>,
+    reply_sender: Sender<Reply>,
     replies: Receiver<Reply>,
+    pipe_name: String,
+    subscription: Option<SubscriptionStatus>,
+    subscription_form: SubscriptionForm,
+    subscription_baseline: Option<SubscriptionForm>,
+    subscription_error: Option<String>,
+    subscription_loading: bool,
+    subscription_saving: bool,
+    subscription_refreshing: bool,
+    subscription_last_poll: Instant,
     tab: Tab,
     status: Option<ServiceStatus>,
     connection_error: Option<String>,
@@ -253,11 +300,23 @@ impl ProxyUiApp {
     fn new(pipe_name: String) -> Self {
         let (commands, rx) = mpsc::channel();
         let (tx, replies) = mpsc::channel();
-        std::thread::spawn(move || worker(pipe_name, rx, tx));
+        let worker_pipe = pipe_name.clone();
+        let reply_sender = tx.clone();
+        std::thread::spawn(move || worker(worker_pipe, rx, tx));
         let _ = commands.send(Command::SystemSettings);
         Self {
             commands,
+            reply_sender,
             replies,
+            pipe_name,
+            subscription: None,
+            subscription_form: SubscriptionForm::default(),
+            subscription_baseline: None,
+            subscription_error: None,
+            subscription_loading: false,
+            subscription_saving: false,
+            subscription_refreshing: false,
+            subscription_last_poll: Instant::now(),
             tab: Tab::Applications,
             status: None,
             connection_error: None,
@@ -303,9 +362,36 @@ impl ProxyUiApp {
     fn send(&self, command: Command) {
         let _ = self.commands.send(command);
     }
+    fn load_subscription(&mut self) {
+        if self.status.is_some() && !self.subscription_loading {
+            self.subscription_loading = true;
+            self.subscription_last_poll = Instant::now();
+            self.send(Command::Subscription);
+        }
+    }
+    fn refresh_subscription(&mut self, ctx: egui::Context) {
+        let form = subscription_dirty(&self.subscription_form, self.subscription_baseline.as_ref()).then(|| self.subscription_form.clone());
+        let pipe_name = self.pipe_name.clone();
+        let replies = self.reply_sender.clone();
+        self.subscription_refreshing = true;
+        self.subscription_error = None;
+        std::thread::spawn(move || {
+            let client = PipeClient::new(pipe_name);
+            let mut saved = None;
+            let result = (|| {
+                if let Some(form) = form {
+                    expect_ok(&client, form.request())?;
+                    saved = Some(form);
+                }
+                expect_ok(&client, IpcRequest::RefreshSubscription)
+            })();
+            let _ = replies.send(Reply::SubscriptionRefreshed(saved, result));
+            ctx.request_repaint();
+        });
+    }
     fn open_settings(&mut self) {
         self.tab = Tab::Settings;
-        if self.status.is_some() { self.send(Command::ControllerInfo); }
+        if self.status.is_some() { self.send(Command::ControllerInfo); self.load_subscription(); }
         if !self.adapters_dirty && !self.adapters_loading && !self.adapters_applying {
             self.adapters_loading = true;
             self.send(Command::Adapters);
@@ -332,6 +418,7 @@ impl ProxyUiApp {
                         self.adapters_loading = true;
                         self.send(Command::Adapters);
                         self.send(Command::ControllerInfo);
+                        self.load_subscription();
                     }
                 }
                 Reply::Status(Err(e)) => {
@@ -450,6 +537,36 @@ impl ProxyUiApp {
                     Err(e) if self.status.is_some() => { self.controller_info = None; self.controller_error = Some(e); }
                     Err(_) => {}
                 },
+                Reply::Subscription(result) => {
+                    self.subscription_loading = false;
+                    match result {
+                        Ok(status) if self.status.is_some() => {
+                            let baseline = SubscriptionForm::from(&status);
+                            if !subscription_dirty(&self.subscription_form, self.subscription_baseline.as_ref()) && !self.subscription_saving && !self.subscription_refreshing {
+                                self.subscription_form = baseline.clone();
+                            }
+                            self.subscription_baseline = Some(baseline);
+                            self.subscription = Some(status);
+                        }
+                        Err(e) if self.status.is_some() => self.subscription_error = Some(e),
+                        _ => {}
+                    }
+                }
+                Reply::SubscriptionSaved(form, result) => {
+                    self.subscription_saving = false;
+                    match result {
+                        Ok(()) => { self.subscription_baseline = Some(form); self.subscription_error = None; }
+                        Err(e) => self.subscription_error = Some(format!("Ошибка сохранения подписки: {e}")),
+                    }
+                    self.load_subscription();
+                }
+                Reply::SubscriptionRefreshed(saved, result) => {
+                    self.subscription_refreshing = false;
+                    if let Some(form) = saved { self.subscription_baseline = Some(form); }
+                    self.subscription_error = result.err().map(|e| format!("Ошибка обновления подписки: {e}"));
+                    self.load_subscription();
+                    self.send(Command::Status);
+                }
                 Reply::Action(Ok(())) => self.error = None,
                 Reply::Rules(Err(e)) => self.rules_error = Some(e),
                 Reply::Processes(Err(e)) => self.processes_error = Some(e),
@@ -475,6 +592,46 @@ fn rules_dirty(current: Option<&RulesConfig>, baseline: Option<&RulesConfig>) ->
         (None, _) => false,
         (Some(_), None) => true,
     }
+}
+
+fn format_local_time(timestamp: u64) -> Option<String> {
+    use windows::Win32::Foundation::{FILETIME, SYSTEMTIME};
+    use windows::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
+    let ticks = timestamp.checked_add(11_644_473_600)?.checked_mul(10_000_000)?;
+    let filetime = FILETIME { dwLowDateTime: ticks as u32, dwHighDateTime: (ticks >> 32) as u32 };
+    let mut utc = SYSTEMTIME::default();
+    let mut local = SYSTEMTIME::default();
+    unsafe {
+        FileTimeToSystemTime(&filetime, &mut utc).ok()?;
+        SystemTimeToTzSpecificLocalTime(None, &utc, &mut local).ok()?;
+    }
+    Some(format!("{:02}.{:02}.{:04} {:02}:{:02}", local.wDay, local.wMonth, local.wYear, local.wHour, local.wMinute))
+}
+
+fn format_last_updated(timestamp: u64) -> String {
+    if timestamp == 0 { "Ещё не обновлялась".into() }
+    else { format_local_time(timestamp).unwrap_or_else(|| "Дата недоступна".into()) }
+}
+
+fn format_traffic(bytes: u64) -> String {
+    const MIB: f64 = 1024.0 * 1024.0;
+    const GIB: f64 = MIB * 1024.0;
+    if bytes >= GIB as u64 { format!("{:.2} ГиБ", bytes as f64 / GIB) }
+    else { format!("{:.2} МиБ", bytes as f64 / MIB) }
+}
+
+fn format_user_info(info: &SubscriptionUserInfo) -> String {
+    let used = match (info.upload, info.download) {
+        (Some(upload), Some(download)) => format_traffic(upload.saturating_add(download)),
+        _ => "неизвестно".into(),
+    };
+    let total = info.total.map(format_traffic).unwrap_or_else(|| "неизвестно".into());
+    let expiry = info.expire.filter(|&value| value != 0).and_then(format_local_time).unwrap_or_else(|| "не указан".into());
+    format!("Трафик: {used} / {total} · Истекает: {expiry}")
+}
+
+fn subscription_interval(hours: u32) -> String {
+    if hours == 0 { "Выключено".into() } else { format!("Каждые {hours} ч") }
 }
 
 fn adapter_visible(adapter: &AdapterInfo) -> bool {
@@ -548,6 +705,63 @@ mod tests {
     use super::*;
 
     #[test]
+    fn subscription_traffic_and_expiry_formatting() {
+        assert_eq!(format_traffic(1_048_576), "1.00 МиБ");
+        assert_eq!(format_traffic(1_610_612_736), "1.50 ГиБ");
+        let info = SubscriptionUserInfo { upload: Some(1_048_576), download: Some(2_097_152), total: Some(1_073_741_824), expire: Some(0) };
+        assert_eq!(format_user_info(&info), "Трафик: 3.00 МиБ / 1.00 ГиБ · Истекает: не указан");
+        let partial = SubscriptionUserInfo { download: Some(1), ..Default::default() };
+        assert!(format_user_info(&partial).contains("неизвестно / неизвестно"));
+    }
+
+    #[test]
+    fn subscription_time_and_interval_formatting() {
+        assert_eq!(format_last_updated(0), "Ещё не обновлялась");
+        assert!(format_local_time(1_700_000_000).is_some());
+        assert_eq!(format_last_updated(u64::MAX), "Дата недоступна");
+        assert_eq!(subscription_interval(0), "Выключено");
+        assert_eq!(subscription_interval(37), "Каждые 37 ч");
+    }
+
+    #[test]
+    fn subscription_form_dirty_ignores_status_metadata() {
+        let status = SubscriptionStatus { url: "https://example.com".into(), auto_update_hours: 12, last_updated_unix: 123, ..Default::default() };
+        let baseline = SubscriptionForm::from(&status);
+        let mut form = baseline.clone();
+        assert!(!subscription_dirty(&form, None));
+        assert!(!subscription_dirty(&form, Some(&baseline)));
+        form.url.clear();
+        assert!(subscription_dirty(&form, Some(&baseline)));
+        form = baseline.clone();
+        form.auto_update_hours = 6;
+        assert!(subscription_dirty(&form, Some(&baseline)));
+    }
+
+    #[test]
+    fn subscription_reloads_preserve_dirty_form_and_refresh_completion_reloads() {
+        let mut app = ProxyUiApp::new("unused-test-pipe".into());
+        let (commands, rx) = mpsc::channel();
+        let (tx, replies) = mpsc::channel();
+        app.commands = commands;
+        app.replies = replies;
+        app.status = Some(ServiceStatus::default());
+        let status = SubscriptionStatus { url: "https://old.example".into(), auto_update_hours: 12, ..Default::default() };
+        tx.send(Reply::Subscription(Ok(status.clone()))).unwrap();
+        app.receive();
+        app.subscription_form.url = "https://edited.example".into();
+        tx.send(Reply::Subscription(Ok(status))).unwrap();
+        app.receive();
+        assert_eq!(app.subscription_form.url, "https://edited.example");
+        app.subscription_refreshing = true;
+        tx.send(Reply::SubscriptionRefreshed(None, Err("failure".into()))).unwrap();
+        app.receive();
+        assert!(!app.subscription_refreshing);
+        assert!(app.subscription_error.as_deref().unwrap().contains("failure"));
+        assert!(matches!(rx.try_recv(), Ok(Command::Subscription)));
+        assert!(matches!(rx.try_recv(), Ok(Command::Status)));
+    }
+
+    #[test]
     fn adapter_order_and_visibility_keep_selected_unnamed() {
         let adapter = |name: &str, description: &str, up, selected| AdapterInfo {
             device_name: name.into(), friendly_name: name.into(), description: description.into(), is_up: up, is_selected: selected,
@@ -585,6 +799,7 @@ mod tests {
         assert!(matches!(rx.try_recv(), Ok(Command::Processes)));
         assert!(matches!(rx.try_recv(), Ok(Command::Adapters)));
         assert!(matches!(rx.try_recv(), Ok(Command::ControllerInfo)));
+        assert!(matches!(rx.try_recv(), Ok(Command::Subscription)));
         tx.send(Reply::Rules(Ok(RulesConfig::default()))).unwrap();
         app.receive();
         assert!(!app.rules.as_ref().unwrap().inherit_children);
@@ -686,6 +901,9 @@ impl eframe::App for ProxyUiApp {
             });
             self.polling = true;
             self.last_poll = Instant::now();
+        }
+        if self.tab == Tab::Settings && self.status.is_some() && self.subscription_last_poll.elapsed() >= Duration::from_secs(5) {
+            self.load_subscription();
         }
         ui.ctx().request_repaint_after(Duration::from_millis(200));
         egui::CentralPanel::default().show(ui, |ui| {
@@ -921,6 +1139,52 @@ impl eframe::App for ProxyUiApp {
                                 }
                                 if ui.button("Отмена").clicked() { self.confirm_install = false; self.install_acknowledged = false; }
                             });
+                        }
+                        ui.separator();
+                        ui.heading("Подписка Mihomo");
+                        let busy = self.subscription_saving || self.subscription_refreshing || self.subscription.as_ref().is_some_and(|status| status.updating);
+                        let ready = self.status.is_some() && self.subscription_baseline.is_some() && !busy;
+                        ui.label("URL подписки");
+                        ui.horizontal(|ui| {
+                            ui.add_enabled_ui(ready, |ui| {
+                                ui.add(egui::TextEdit::singleline(&mut self.subscription_form.url).hint_text("https://...").desired_width((ui.available_width() - 32.0).max(80.0)));
+                                if ui.button("✕").on_hover_text("Очистить URL").clicked() { self.subscription_form.url.clear(); }
+                            });
+                        });
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label("Автообновление:");
+                            ui.add_enabled_ui(ready, |ui| {
+                                egui::ComboBox::from_id_salt("subscription_interval")
+                                    .selected_text(subscription_interval(self.subscription_form.auto_update_hours))
+                                    .show_ui(ui, |ui| {
+                                        for hours in [0, 6, 12, 24, 72, 168] {
+                                            ui.selectable_value(&mut self.subscription_form.auto_update_hours, hours, subscription_interval(hours));
+                                        }
+                                    });
+                            });
+                        });
+                        ui.horizontal_wrapped(|ui| {
+                            let dirty = subscription_dirty(&self.subscription_form, self.subscription_baseline.as_ref());
+                            if ui.add_enabled(ready && dirty, egui::Button::new("Сохранить")).clicked() {
+                                self.subscription_saving = true;
+                                self.subscription_error = None;
+                                self.send(Command::SaveSubscription(self.subscription_form.clone()));
+                            }
+                            if ui.add_enabled(ready, egui::Button::new("Обновить сейчас")).clicked() {
+                                self.refresh_subscription(ui.ctx().clone());
+                            }
+                            if self.subscription_refreshing || self.subscription.as_ref().is_some_and(|status| status.updating) {
+                                ui.spinner();
+                                ui.label("Обновление подписки...");
+                            }
+                        });
+                        if let Some(status) = &self.subscription {
+                            ui.label(format!("Последнее обновление: {}", format_last_updated(status.last_updated_unix)));
+                            if let Some(info) = &status.user_info { ui.add(egui::Label::new(format_user_info(info)).wrap()); }
+                            if let Some(error) = &status.last_error { notice(ui, format!("Ошибка подписки: {error}"), false); }
+                        }
+                        if let Some(error) = &self.subscription_error {
+                            if self.connection_error.as_deref() != Some(error.as_str()) { notice(ui, error.clone(), false); }
                         }
                         ui.separator();
                         ui.heading("Zashboard");
