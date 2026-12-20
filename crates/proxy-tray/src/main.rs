@@ -11,6 +11,7 @@ use crate::pipe_client::PipeClient;
 
 mod pipe_client;
 mod ui;
+mod windows_settings;
 
 fn create_fallback_icon() -> Result<tray_icon::Icon> {
     let width = 16u32;

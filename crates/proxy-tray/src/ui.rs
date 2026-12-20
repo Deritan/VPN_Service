@@ -1,7 +1,8 @@
+use crate::windows_settings::{self, ServiceStatus as WindowsServiceStatus};
 use anyhow::Result;
 use eframe::egui;
 use proxy_common::config::{RuleAction, RuleEntry, RuleKind, RulesConfig};
-use proxy_common::ipc::{IpcRequest, IpcResponse, RunningProcess, ServiceStatus};
+use proxy_common::ipc::{AdapterInfo, IpcRequest, IpcResponse, RunningProcess, ServiceStatus};
 use proxy_common::logging::{LogCategory, LogEntry};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant};
@@ -31,6 +32,11 @@ enum Command {
     Update(RulesConfig),
     Enabled(bool),
     Restart,
+    Adapters,
+    UpdateAdapters(Vec<String>),
+    SystemSettings,
+    ServiceAction(&'static str),
+    Autostart(bool),
 }
 enum Reply {
     Status(Result<ServiceStatus, String>),
@@ -39,6 +45,10 @@ enum Reply {
     Processes(Result<Vec<RunningProcess>, String>),
     Updated(Result<(), String>),
     Action(Result<(), String>),
+    Adapters(Result<Vec<AdapterInfo>, String>),
+    AdaptersUpdated(Result<(), String>),
+    SystemSettings(Result<WindowsServiceStatus, String>, Result<bool, String>),
+    SystemAction(Result<(), String>),
 }
 
 fn request(client: &PipeClient, request: IpcRequest) -> Result<IpcResponse, String> {
@@ -96,6 +106,25 @@ fn worker(pipe_name: String, commands: Receiver<Command>, replies: Sender<Reply>
             Command::Restart => {
                 Reply::Action(client.restart_mihomo().map_err(|e| format!("{e:#}")))
             }
+            Command::Adapters => Reply::Adapters(
+                request(&client, IpcRequest::ListAdapters).and_then(|response| match response {
+                    IpcResponse::Adapters(adapters) => Ok(adapters),
+                    other => Err(format!("Неожиданный ответ: {other:?}")),
+                }),
+            ),
+            Command::UpdateAdapters(adapters) => {
+                Reply::AdaptersUpdated(expect_ok(&client, adapter_update_request(adapters)))
+            }
+            Command::SystemSettings => Reply::SystemSettings(
+                windows_settings::service_status().map_err(|e| format!("{e:#}")),
+                windows_settings::autostart_enabled().map_err(|e| format!("{e:#}")),
+            ),
+            Command::ServiceAction(args) => Reply::SystemAction(
+                windows_settings::launch_elevated(args).map_err(|e| format!("{e:#}")),
+            ),
+            Command::Autostart(enabled) => Reply::SystemAction(
+                windows_settings::set_autostart(enabled).map_err(|e| format!("{e:#}")),
+            ),
         };
         if replies.send(reply).is_err() {
             break;
@@ -103,8 +132,13 @@ fn worker(pipe_name: String, commands: Receiver<Command>, replies: Sender<Reply>
     }
 }
 
+fn adapter_update_request(adapters: Vec<String>) -> IpcRequest {
+    IpcRequest::UpdateAdapters { adapters }
+}
+
 #[derive(PartialEq)]
 enum Tab {
+    Applications,
     Settings,
     Logs,
 }
@@ -186,6 +220,20 @@ struct ProxyUiApp {
     last_poll: Instant,
     polling: bool,
     applying: bool,
+    adapters: Option<Vec<AdapterInfo>>,
+    adapters_dirty: bool,
+    adapters_loading: bool,
+    adapters_applying: bool,
+    system_status: Option<WindowsServiceStatus>,
+    autostart: Option<bool>,
+    system_busy: bool,
+    system_refresh_at: Option<Instant>,
+    adapter_message: Option<String>,
+    system_status_error: Option<String>,
+    autostart_error: Option<String>,
+    confirm_install: bool,
+    install_acknowledged: bool,
+    system_message: Option<String>,
 }
 impl ProxyUiApp {
     fn new(pipe_name: String) -> Self {
@@ -194,10 +242,12 @@ impl ProxyUiApp {
         std::thread::spawn(move || worker(pipe_name, rx, tx));
         let _ = commands.send(Command::Rules);
         let _ = commands.send(Command::Processes);
+        let _ = commands.send(Command::Adapters);
+        let _ = commands.send(Command::SystemSettings);
         Self {
             commands,
             replies,
-            tab: Tab::Settings,
+            tab: Tab::Applications,
             status: None,
             error: None,
             rules: None,
@@ -212,6 +262,20 @@ impl ProxyUiApp {
             last_poll: Instant::now() - Duration::from_secs(10),
             polling: false,
             applying: false,
+            adapters: None,
+            adapters_dirty: false,
+            adapters_loading: true,
+            adapters_applying: false,
+            system_status: None,
+            autostart: None,
+            system_busy: true,
+            system_refresh_at: None,
+            adapter_message: None,
+            system_status_error: None,
+            autostart_error: None,
+            confirm_install: false,
+            install_acknowledged: false,
+            system_message: None,
         }
     }
     fn send(&self, command: Command) {
@@ -255,6 +319,64 @@ impl ProxyUiApp {
                         }
                         Err(e) => self.error = Some(e),
                     }
+                }
+                Reply::Adapters(result) => {
+                    self.adapters_loading = false;
+                    match result {
+                        Ok(adapters) if !self.adapters_dirty => self.adapters = Some(adapters),
+                        Ok(_) => {}
+                        Err(e) => self.error = Some(e),
+                    }
+                }
+                Reply::AdaptersUpdated(result) => {
+                    self.adapters_applying = false;
+                    match result {
+                        Ok(()) => {
+                            self.adapters_dirty = false;
+                            self.adapters_loading = true;
+                            self.send(Command::Adapters);
+                            self.adapter_message = Some("Настройки адаптеров сохранены".into());
+                        }
+                        Err(e) => {
+                            self.adapter_message = Some(format!("Ошибка сохранения адаптеров: {e}"))
+                        }
+                    }
+                }
+                Reply::SystemSettings(status, autostart) => {
+                    self.system_busy = false;
+                    match status {
+                        Ok(status) => {
+                            self.system_status = Some(status);
+                            self.system_status_error = None;
+                        }
+                        Err(e) => {
+                            self.system_status = None;
+                            self.system_status_error = Some(e);
+                        }
+                    }
+                    match autostart {
+                        Ok(enabled) => {
+                            self.autostart = Some(enabled);
+                            self.autostart_error = None;
+                        }
+                        Err(e) => {
+                            self.autostart = None;
+                            self.autostart_error = Some(e);
+                        }
+                    }
+                }
+                Reply::SystemAction(result) => {
+                    match result {
+                        Ok(()) => {
+                            self.error = None;
+                            self.system_message = Some("Команда отправлена; результат будет уточнён при обновлении состояния".into());
+                        }
+                        Err(e) => {
+                            self.error = Some(e);
+                            self.system_message = None;
+                        }
+                    }
+                    self.system_refresh_at = Some(Instant::now() + Duration::from_secs(2));
                 }
                 Reply::Action(Ok(())) => self.error = None,
                 Reply::Rules(Err(e)) | Reply::Processes(Err(e)) | Reply::Action(Err(e)) => {
@@ -311,6 +433,19 @@ fn set_process_rule(rules: &mut RulesConfig, process: &RunningProcess, selected:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn adapter_update_payload_preserves_device_names_and_auto_mode() {
+        let devices = vec![r"\Device\NPF_{123}".to_string()];
+        match adapter_update_request(devices.clone()) {
+            IpcRequest::UpdateAdapters { adapters } => assert_eq!(adapters, devices),
+            _ => panic!("wrong request"),
+        }
+        match adapter_update_request(Vec::new()) {
+            IpcRequest::UpdateAdapters { adapters } => assert!(adapters.is_empty()),
+            _ => panic!("wrong request"),
+        }
+    }
 
     #[test]
     fn log_filters_use_category_protocol_and_action() {
@@ -381,6 +516,13 @@ mod tests {
 impl eframe::App for ProxyUiApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.receive();
+        if self
+            .system_refresh_at
+            .is_some_and(|at| Instant::now() >= at)
+        {
+            self.system_refresh_at = None;
+            self.send(Command::SystemSettings);
+        }
         if !self.polling && self.last_poll.elapsed() >= Duration::from_secs(1) {
             self.send(Command::Refresh {
                 seq: self.last_seq,
@@ -391,6 +533,7 @@ impl eframe::App for ProxyUiApp {
         }
         ui.ctx().request_repaint_after(Duration::from_millis(200));
         egui::CentralPanel::default().show(ui, |ui| {
+            if self.tab == Tab::Settings {
             if let Some(status) = &self.status {
                 ui.horizontal_wrapped(|ui| {
                     let mut enabled = status.enabled;
@@ -430,17 +573,28 @@ impl eframe::App for ProxyUiApp {
             } else {
                 ui.label("Нет связи со службой");
             }
+            }
             if let Some(error) = &self.error {
                 ui.colored_label(egui::Color32::LIGHT_RED, error);
             }
             ui.separator();
             ui.horizontal(|ui| {
-                ui.selectable_value(&mut self.tab, Tab::Settings, "Приложения (Whitelist)");
+                ui.selectable_value(&mut self.tab, Tab::Applications, "Приложения (Whitelist)");
+                if ui.selectable_value(&mut self.tab, Tab::Settings, "Настройки").clicked() {
+                    if !self.adapters_dirty && !self.adapters_loading && !self.adapters_applying {
+                        self.adapters_loading = true;
+                        self.send(Command::Adapters);
+                    }
+                    if !self.system_busy {
+                        self.system_busy = true;
+                        self.send(Command::SystemSettings);
+                    }
+                }
                 ui.selectable_value(&mut self.tab, Tab::Logs, "Логи");
             });
             ui.separator();
             match self.tab {
-                Tab::Settings => {
+                Tab::Applications => {
                     ui.horizontal(|ui| {
                         ui.label("Процессы:");
                         ui.text_edit_singleline(&mut self.process_filter);
@@ -545,6 +699,110 @@ impl eframe::App for ProxyUiApp {
                     } else if ui.button("Загрузить правила").clicked() {
                         self.send(Command::Rules);
                     }
+                }
+                Tab::Settings => {
+                    egui::ScrollArea::vertical().show(ui, |ui| {
+                        ui.heading("Режим работы и служба Windows (VpnProxyRouter)");
+                        let status = match &self.system_status {
+                            Some(WindowsServiceStatus::NotInstalled) => "Не установлена",
+                            Some(WindowsServiceStatus::Stopped) => "Остановлена",
+                            Some(WindowsServiceStatus::Running) => "Работает",
+                            None => "Неизвестно",
+                        };
+                        ui.label(format!("Состояние: {status}"));
+                        let mode = match (&self.system_status, self.status.is_some()) {
+                            (Some(WindowsServiceStatus::Running), true) => "Служба Windows (подключена)",
+                            (Some(WindowsServiceStatus::Running), false) => "Служба Windows (нет связи)",
+                            (Some(WindowsServiceStatus::Stopped | WindowsServiceStatus::NotInstalled), true) => "Вероятно portable (подключено)",
+                            (Some(_), false) => "Не запущено или нет связи",
+                            (None, _) => "Неизвестен",
+                        };
+                        ui.label(format!("Режим: {mode}"));
+                        if let Some(message) = &self.system_message { ui.label(message); }
+                        if let Some(error) = &self.system_status_error {
+                            ui.colored_label(egui::Color32::LIGHT_RED, format!("Ошибка состояния службы: {error}"));
+                        }
+                        ui.horizontal_wrapped(|ui| {
+                            for (label, args, enabled) in [
+                                ("Установить как службу", "--install-service", matches!(self.system_status, Some(WindowsServiceStatus::NotInstalled))),
+                                ("Удалить службу", "--uninstall-service", matches!(self.system_status, Some(WindowsServiceStatus::Stopped | WindowsServiceStatus::Running))),
+                                ("Запустить службу", "--start-service", matches!(self.system_status, Some(WindowsServiceStatus::Stopped))),
+                                ("Остановить службу", "--stop-service", matches!(self.system_status, Some(WindowsServiceStatus::Running))),
+                                ("Запустить портативно", "--console", self.status.is_none() && matches!(self.system_status, Some(WindowsServiceStatus::NotInstalled))),
+                            ] {
+                                if ui.add_enabled(enabled && !self.system_busy, egui::Button::new(label)).clicked() {
+                                    if args == "--install-service" && self.status.is_some() {
+                                        self.confirm_install = true;
+                                    } else {
+                                        self.system_busy = true;
+                                        self.send(Command::ServiceAction(args));
+                                    }
+                                }
+                            }
+                            if ui.add_enabled(!self.system_busy, egui::Button::new("Обновить статус")).clicked() {
+                                self.system_busy = true;
+                                self.send(Command::SystemSettings);
+                            }
+                        });
+                        if self.confirm_install {
+                            ui.colored_label(egui::Color32::YELLOW, "Обнаружено подключение к запущенному экземпляру. Закройте окно portable proxy-service перед установкой службы, чтобы избежать конфликта портов Mihomo.");
+                            ui.checkbox(&mut self.install_acknowledged, "Я закрыл окно portable proxy-service и понимаю риск конфликта портов");
+                            ui.horizontal(|ui| {
+                                if ui.add_enabled(self.install_acknowledged, egui::Button::new("Подтвердить установку службы")).clicked() {
+                                    self.confirm_install = false;
+                                    self.install_acknowledged = false;
+                                    self.system_busy = true;
+                                    self.send(Command::ServiceAction("--install-service"));
+                                }
+                                if ui.button("Отмена").clicked() { self.confirm_install = false; self.install_acknowledged = false; }
+                            });
+                        }
+                        ui.separator();
+                        ui.heading("Автозапуск");
+                        if let Some(mut enabled) = self.autostart {
+                            if ui.add_enabled(!self.system_busy, egui::Checkbox::new(&mut enabled, "Запускать трей вместе с Windows")).changed() {
+                                self.system_busy = true;
+                                self.send(Command::Autostart(enabled));
+                            }
+                        }
+                        if let Some(error) = &self.autostart_error {
+                            ui.colored_label(egui::Color32::LIGHT_RED, format!("Ошибка автозапуска: {error}"));
+                        }
+                        ui.separator();
+                        ui.heading("Сетевые адаптеры");
+                        ui.label("Пустой выбор означает автоматический режим. Если отмечены все адаптеры, текущий режим определить невозможно: это может быть автоматический режим или явный выбор всех. Сохранение заменит список, включая отсутствующие в перечне адаптеры.");
+                        if self.adapters_loading { ui.label("Загрузка адаптеров…"); }
+                        if let Some(message) = &self.adapter_message { ui.label(message); }
+                        if let Some(adapters) = &mut self.adapters {
+                            ui.add_enabled_ui(!self.adapters_loading && !self.adapters_applying, |ui| {
+                                for adapter in adapters.iter_mut() {
+                                    let label = format!("{} — {} — {}", adapter.friendly_name, adapter.description, if adapter.is_up { "Подключён" } else { "Отключён" });
+                                    if ui.checkbox(&mut adapter.is_selected, label).on_hover_text(&adapter.device_name).changed() {
+                                        self.adapters_dirty = true;
+                                        self.adapter_message = None;
+                                    }
+                                }
+                            });
+                        }
+                        ui.horizontal_wrapped(|ui| {
+                            let selected: Vec<String> = self.adapters.as_ref().into_iter().flatten()
+                                .filter(|adapter| adapter.is_selected).map(|adapter| adapter.device_name.clone()).collect();
+                            if ui.add_enabled(self.adapters_dirty && !self.adapters_applying && !self.adapters_loading, egui::Button::new("Применить адаптеры")).clicked() {
+                                self.adapters_applying = true;
+                                self.adapter_message = None;
+                                self.send(Command::UpdateAdapters(selected));
+                            }
+                            if ui.add_enabled(!self.adapters_applying && !self.adapters_loading, egui::Button::new("Сбросить (Авто)")).clicked() {
+                                self.adapters_applying = true;
+                                self.adapter_message = None;
+                                self.send(Command::UpdateAdapters(Vec::new()));
+                            }
+                            if ui.add_enabled(!self.adapters_dirty && !self.adapters_loading && !self.adapters_applying, egui::Button::new("Обновить адаптеры")).clicked() {
+                                self.adapters_loading = true;
+                                self.send(Command::Adapters);
+                            }
+                        });
+                    });
                 }
                 Tab::Logs => {
                     ui.horizontal_wrapped(|ui| {
