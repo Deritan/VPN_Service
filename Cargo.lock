@@ -3356,12 +3356,9 @@ checksum = "3d595e54a326bc53c1c197b32d295e14b169e3cfeaa8dc82b529f947fba6bcf5"
 name = "proxy-common"
 version = "0.1.0"
 dependencies = [
- "anyhow",
  "serde",
- "serde_json",
  "thiserror 2.0.21",
  "toml",
- "tracing",
 ]
 
 [[package]]
@@ -3383,6 +3380,7 @@ dependencies = [
  "smoltcp",
  "thiserror 2.0.21",
  "tokio",
+ "toml",
  "tracing",
  "tracing-subscriber",
  "windows 0.101.0",
@@ -3400,9 +3398,7 @@ dependencies = [
  "rfd",
  "serde",
  "serde_json",
- "tokio",
  "tracing",
- "tracing-subscriber",
  "tray-icon",
  "windows 0.101.0",
 ]

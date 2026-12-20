@@ -1,3 +1,4 @@
+use crate::config::{RuleEntry, RulesConfig};
 use crate::logging::LogEntry;
 use serde::{Deserialize, Serialize};
 
@@ -6,6 +7,9 @@ pub enum IpcRequest {
     GetStatus,
     SetEnabled { enabled: bool },
     ReloadConfig,
+    GetRules,
+    UpdateRules { entries: Vec<RuleEntry>, inherit_children: bool },
+    ListRunningProcesses,
     RestartMihomo,
     PollLogs { since_seq: u64, limit: usize },
 }
@@ -16,6 +20,16 @@ pub enum IpcResponse {
     Ok,
     Error(String),
     Logs(Vec<LogEntry>),
+    Rules(RulesConfig),
+    RunningProcesses(Vec<RunningProcess>),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RunningProcess {
+    pub sample_pid: u32,
+    pub exe_name: String,
+    pub exe_path: Option<String>,
+    pub is_proxied: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

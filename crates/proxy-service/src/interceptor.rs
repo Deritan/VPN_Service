@@ -851,13 +851,13 @@ fn run_pending_worker(
             }
         }
 
-        let cfg = state.config.load();
-        let mihomo_pid = state.mihomo.snapshot().pid;
-
         for pkt in batch {
             if !ctrl.enabled.load(Ordering::SeqCst) || ctrl.generation.load(Ordering::SeqCst) != pkt.generation {
                 continue;
             }
+            let _config_guard = state.config_update_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let cfg = state.config.load();
+            let mihomo_pid = state.mihomo.snapshot().pid;
             let owner = if let Some(found) =
                 state
                     .process_table
@@ -998,6 +998,7 @@ fn resolve_dns_initiator(
     }
     let started = Instant::now();
     let lookup = || {
+        let _guard = state.config_update_lock.lock().unwrap_or_else(|e| e.into_inner());
         let config = state.config.load();
         let mihomo_pid = state.mihomo.snapshot().pid;
         select_dns_owner(

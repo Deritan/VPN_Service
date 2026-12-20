@@ -60,24 +60,23 @@ impl RingLogBuffer {
         action: Option<String>,
         message: impl Into<String>,
     ) {
-        let seq = self.next_seq.fetch_add(1, Ordering::Relaxed);
         let timestamp_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_millis() as u64)
             .unwrap_or(0);
 
-        let entry = LogEntry {
-            seq,
-            timestamp_ms,
-            level,
-            category,
-            pid,
-            process,
-            action,
-            message: message.into(),
-        };
-
         if let Ok(mut guard) = self.entries.lock() {
+            let seq = self.next_seq.fetch_add(1, Ordering::Relaxed);
+            let entry = LogEntry {
+                seq,
+                timestamp_ms,
+                level,
+                category,
+                pid,
+                process,
+                action,
+                message: message.into(),
+            };
             if guard.len() >= self.capacity {
                 guard.pop_front();
             }
@@ -95,5 +94,29 @@ impl RingLogBuffer {
             .take(limit)
             .cloned()
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+
+    #[test]
+    fn concurrent_entries_follow_sequence_order() {
+        let buffer = Arc::new(RingLogBuffer::new(4000));
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                let buffer = Arc::clone(&buffer);
+                scope.spawn(move || {
+                    for _ in 0..500 {
+                        buffer.push(LogLevel::Info, LogCategory::Service, None, None, None, "test");
+                    }
+                });
+            }
+        });
+        let entries = buffer.poll_since(0, 4000);
+        assert_eq!(entries.len(), 4000);
+        assert!(entries.windows(2).all(|pair| pair[0].seq + 1 == pair[1].seq));
     }
 }

@@ -21,6 +21,7 @@ pub mod udp;
 pub struct AppState {
     pub config_path: PathBuf,
     pub config: ArcSwap<AppConfig>,
+    pub config_update_lock: std::sync::Mutex<()>,
     pub enabled: AtomicBool,
     pub logs: RingLogBuffer,
     pub mihomo: Arc<mihomo::MihomoManager>,
@@ -40,6 +41,7 @@ impl AppState {
         Arc::new(Self {
             config_path,
             config: ArcSwap::from_pointee(config),
+            config_update_lock: std::sync::Mutex::new(()),
             enabled,
             logs,
             mihomo,

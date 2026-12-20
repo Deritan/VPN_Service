@@ -73,6 +73,28 @@ impl ProcessTable {
         }
     }
 
+    pub fn invalidate_rules_cache(&self) {
+        self.ports.clear();
+        self.proc_cache.clear();
+    }
+
+    pub fn list_running_processes(&self, config: &AppConfig, mihomo_pid: Option<u32>) -> Vec<proxy_common::ipc::RunningProcess> {
+        let snapshot = take_process_snapshot();
+        let mut processes: Vec<_> = snapshot.iter().filter_map(|(&pid, (_, exe_name))| {
+            let owner = self.classify_pid(pid, &snapshot, config, mihomo_pid);
+            if owner.is_mihomo { return None; }
+            let (path, _) = query_process_image_and_time(pid);
+            Some(proxy_common::ipc::RunningProcess {
+                sample_pid: pid,
+                exe_name: exe_name.clone(),
+                exe_path: path.map(|p| p.to_string_lossy().into_owned()),
+                is_proxied: owner.action == RuleAction::Proxy,
+            })
+        }).collect();
+        normalize_process_list(&mut processes);
+        processes
+    }
+
     pub fn lookup_port(
         &self,
         proto: Proto,
@@ -270,6 +292,24 @@ impl ProcessTable {
         self.proc_cache.insert(pid, (meta.clone(), Instant::now()));
         meta
     }
+}
+
+fn normalize_process_list(processes: &mut Vec<proxy_common::ipc::RunningProcess>) {
+    processes.retain(|p| {
+        p.sample_pid > 4
+            && !p.exe_name.trim().is_empty()
+            && !p.exe_name.eq_ignore_ascii_case("mihomo.exe")
+            && p.exe_path.as_deref().is_some_and(|path| !path.trim().is_empty())
+    });
+    processes.sort_by_key(|p| (p.exe_name.to_lowercase(), p.exe_path.as_deref().unwrap_or("").to_lowercase(), p.sample_pid));
+    processes.dedup_by(|a, b| {
+        let same = a.exe_name.eq_ignore_ascii_case(&b.exe_name)
+            && a.exe_path.as_deref().unwrap_or("").eq_ignore_ascii_case(b.exe_path.as_deref().unwrap_or(""));
+        if same {
+            b.is_proxied |= a.is_proxied;
+        }
+        same
+    });
 }
 
 fn port_candidates(proto: Proto, local_addr: IpAddr) -> [Option<IpAddr>; 3] {
@@ -656,6 +696,20 @@ mod tests {
             is_mihomo: false,
             last_seen: Instant::now(),
         }
+    }
+
+    #[test]
+    fn process_list_filters_sorts_and_deduplicates() {
+        use proxy_common::ipc::RunningProcess;
+        let make = |sample_pid, name: &str, path: Option<&str>| RunningProcess { sample_pid, exe_name: name.into(), exe_path: path.map(str::to_owned), is_proxied: false };
+        let mut proxy = make(9, "A.exe", Some("C:\\a.exe"));
+        proxy.is_proxied = true;
+        let mut list = vec![make(8, "z.exe", None), proxy, make(7, "a.exe", Some("c:\\A.exe")), make(4, "system", Some("C:\\system.exe")), make(10, "", None), make(11, "MiHoMo.ExE", Some("C:\\mihomo.exe")), make(12, "z.exe", Some("C:\\z.exe"))];
+        normalize_process_list(&mut list);
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0].sample_pid, 7);
+        assert!(list[0].is_proxied);
+        assert_eq!(list[1].exe_name, "z.exe");
     }
 
     #[test]

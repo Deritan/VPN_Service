@@ -55,16 +55,12 @@ fn main() -> Result<()> {
 
 fn run_tray_loop(pipe_name: String) -> Result<()> {
     let menu = Menu::new();
-    let item_open = MenuItem::new("Открыть панель управления", true, None);
-    let item_toggle = MenuItem::new("Переключить Вкл/Выкл", true, None);
-    let item_reload = MenuItem::new("Перезагрузить конфиг", true, None);
-    let item_restart = MenuItem::new("Перезапустить Mihomo", true, None);
-    let item_quit = MenuItem::new("Выход из трея", true, None);
+    let item_open = MenuItem::new("Открыть настройки и логи", true, None);
+    let item_toggle = MenuItem::new("Включить / Выключить прокси", true, None);
+    let item_quit = MenuItem::new("Выход", true, None);
 
     menu.append(&item_open)?;
     menu.append(&item_toggle)?;
-    menu.append(&item_reload)?;
-    menu.append(&item_restart)?;
     menu.append(&item_quit)?;
 
     let icon = create_fallback_icon()?;
@@ -74,7 +70,27 @@ fn run_tray_loop(pipe_name: String) -> Result<()> {
         .with_icon(icon)
         .build()?;
 
-    let client = PipeClient::new(pipe_name.clone());
+    let (commands, receiver) = std::sync::mpsc::channel::<u8>();
+    let worker_pipe = pipe_name.clone();
+    std::thread::spawn(move || {
+        let client = PipeClient::new(worker_pipe);
+        while let Ok(command) = receiver.recv() {
+            match command {
+                0 => {
+                    if let Ok(status) = client.get_status() {
+                        let _ = client.set_enabled(!status.enabled);
+                    }
+                }
+                1 => {
+                    let _ = client.reload_config();
+                }
+                2 => {
+                    let _ = client.restart_mihomo();
+                }
+                _ => {}
+            }
+        }
+    });
     let mut ui_child: Option<Child> = None;
 
     let open_ui = |child_slot: &mut Option<Child>| {
@@ -107,13 +123,7 @@ fn run_tray_loop(pipe_name: String) -> Result<()> {
             if event.id == item_open.id() {
                 open_ui(&mut ui_child);
             } else if event.id == item_toggle.id() {
-                if let Ok(st) = client.get_status() {
-                    let _ = client.set_enabled(!st.enabled);
-                }
-            } else if event.id == item_reload.id() {
-                let _ = client.reload_config();
-            } else if event.id == item_restart.id() {
-                let _ = client.restart_mihomo();
+                let _ = commands.send(0);
             } else if event.id == item_quit.id() {
                 if let Some(mut c) = ui_child.take() {
                     let _ = c.kill();
