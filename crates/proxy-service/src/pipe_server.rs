@@ -2,13 +2,12 @@ use anyhow::{Context, Result};
 use proxy_common::config::{AppConfig, RulesConfig};
 use std::io::Write;
 use std::os::windows::ffi::OsStrExt;
-use std::os::windows::io::{AsRawHandle, FromRawHandle};
+use std::os::windows::io::FromRawHandle;
 use std::os::windows::fs::MetadataExt;
 use std::path::Path;
 use std::sync::atomic::AtomicU64;
-use windows::Win32::Storage::FileSystem::{CreateFileW, SetFileInformationByHandle, FileRenameInfo, FILE_RENAME_INFO, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_NONE};
-use windows::Win32::Foundation::{GENERIC_WRITE, HANDLE};
-use windows::Win32::Storage::FileSystem::DELETE;
+use windows::Win32::Storage::FileSystem::{CreateFileW, MoveFileExW, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_NONE, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH};
+use windows::Win32::Foundation::GENERIC_WRITE;
 use proxy_common::ipc::{IpcRequest, IpcResponse};
 use proxy_common::logging::{LogCategory, LogLevel};
 use std::sync::Arc;
@@ -178,10 +177,24 @@ mod tests {
         assert!(reject_reparse_point(&link).is_err());
         let state = AppState::new(link.clone(), AppConfig::default());
         let response = process_request(IpcRequest::UpdateRules { entries: vec![RuleEntry { kind: RuleKind::ExeName, pattern: "test.exe".into(), action: RuleAction::Proxy }], inherit_children: false }, &state);
-        assert!(matches!(response, IpcResponse::Error(_)));
+        assert!(matches!(response, IpcResponse::Error(ref message) if message.contains("check_reparse target")));
         assert!(state.config.load().rules.entries.is_empty());
         std::fs::remove_dir(&link).unwrap();
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn relative_path_replaces_existing_file() {
+        let name = format!("vpn-relative-{}-config.toml", std::process::id());
+        let path = std::path::PathBuf::from(".").join(name);
+        let original = AppConfig::default();
+        original.save(&path).unwrap();
+        let state = AppState::new(path.clone(), original);
+        let entries = vec![RuleEntry { kind: RuleKind::ExeName, pattern: "test.exe".into(), action: RuleAction::Proxy }];
+        let response = process_request(IpcRequest::UpdateRules { entries: entries.clone(), inherit_children: false }, &state);
+        assert!(matches!(response, IpcResponse::Ok), "{response:?}");
+        assert_eq!(AppConfig::load(&path).unwrap().rules.entries, entries);
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]
@@ -209,37 +222,32 @@ fn reject_reparse_point(path: &Path) -> Result<()> {
 }
 
 fn persist_config(path: &Path, config: &AppConfig) -> Result<()> {
-    reject_reparse_point(path)?;
-    config.validate()?;
-    let content = toml::to_string_pretty(config)?;
-    let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    let path = std::path::absolute(path).context("resolve_path")?;
+    reject_reparse_point(&path).context("check_reparse target")?;
+    config.validate().context("validate_config")?;
+    let content = toml::to_string_pretty(config).context("serialize_config")?;
+    let parent = path.parent().context("resolve_parent")?;
     static NEXT: AtomicU64 = AtomicU64::new(0);
     for _ in 0..128 {
         let temp = parent.join(format!(".vpn-service-{}-{}.tmp", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
         let wide: Vec<u16> = temp.as_os_str().encode_wide().chain(Some(0)).collect();
-        let handle = match unsafe { CreateFileW(PCWSTR(wide.as_ptr()), GENERIC_WRITE.0 | DELETE.0, FILE_SHARE_NONE, None, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, None) } {
+        let handle = match unsafe { CreateFileW(PCWSTR(wide.as_ptr()), GENERIC_WRITE.0, FILE_SHARE_NONE, None, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, None) } {
             Ok(handle) => handle,
             Err(e) if e.code().0 as u32 == 0x80070050 => continue,
-            Err(e) => return Err(e.into()),
+            Err(e) => return Err(e).context("create_temp"),
         };
         let result = (|| -> Result<()> {
-            let mut file = unsafe { std::fs::File::from_raw_handle(handle.0) };
-            reject_reparse_point(&temp)?;
-            file.write_all(content.as_bytes())?;
-            file.sync_all()?;
-            reject_reparse_point(path)?;
-            let target = std::path::absolute(path)?;
-            let target: Vec<u16> = target.as_os_str().encode_wide().collect();
-            let offset = std::mem::offset_of!(FILE_RENAME_INFO, FileName);
-            let bytes = offset + target.len() * 2;
-            let mut storage = vec![0usize; bytes.div_ceil(std::mem::size_of::<usize>())];
-            let info = storage.as_mut_ptr().cast::<FILE_RENAME_INFO>();
-            unsafe {
-                (*info).Anonymous.ReplaceIfExists = true.into();
-                (*info).FileNameLength = (target.len() * 2).try_into()?;
-                std::ptr::copy_nonoverlapping(target.as_ptr(), std::ptr::addr_of_mut!((*info).FileName).cast::<u16>(), target.len());
-                SetFileInformationByHandle(HANDLE(file.as_raw_handle()), FileRenameInfo, info.cast(), bytes.try_into()?)?;
+            {
+                let mut file = unsafe { std::fs::File::from_raw_handle(handle.0) };
+                file.write_all(content.as_bytes()).context("write_temp")?;
+                file.sync_all().context("sync_temp")?;
             }
+            reject_reparse_point(&temp).context("check_reparse temp")?;
+            reject_reparse_point(&path).context("check_reparse target")?;
+            let target: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+            unsafe {
+                MoveFileExW(PCWSTR(wide.as_ptr()), PCWSTR(target.as_ptr()), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)
+            }.context("move_file")?;
             Ok(())
         })();
         if result.is_err() {
@@ -247,7 +255,7 @@ fn persist_config(path: &Path, config: &AppConfig) -> Result<()> {
         }
         return result;
     }
-    anyhow::bail!("unable to create unique temporary config file")
+    anyhow::bail!("create_temp: unable to create unique temporary config file")
 }
 
 fn process_request(req: IpcRequest, state: &AppState) -> IpcResponse {
