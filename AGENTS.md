@@ -8,15 +8,16 @@ A transparent per-process proxy router targeting Windows 11 Pro 24H2 (build 2610
 - `crates/proxy-service`: portable `--console` mode and `VpnProxyRouter` Windows service (LocalSystem); Mihomo job management, process and port attribution, adapter selection, packet interception, ETW DNS attribution, smoltcp TCP and SOCKS5 UDP ASSOCIATE.
 - `crates/proxy-tray`: background tray and on-demand `eframe` window for rules, adapters, logs and service settings.
 - An empty adapter selection means automatic selection. Service management and portable startup require elevation.
-- External Controller, Zashboard and generated `runtime.config.yaml` are not yet integrated. Do not expose a LocalSystem Mihomo controller credential to ordinary IPC clients without an approved security design.
+- External Controller (`127.0.0.1` + generated `secret` + strict `external-controller-cors`), Zashboard static UI and generated `runtime.config.yaml` are supported for single-user desktop use. `proxy-tray` may retrieve controller metadata (including `secret` for clipboard copy) via `GetControllerInfo` so the local user can open and authenticate in Zashboard without UAC prompts.
 
 ## Hard constraints
 
 - No Wintun, TUN, TAP or other virtual network adapters; no Fake-IP.
 - Select PROXY versus DIRECT by process, not domain lists or geosite rules.
 - Do not disable Windows `Dnscache`, inject DLLs, hook APIs or develop a custom kernel driver.
-- The named pipe grants SYSTEM, Administrators and Authenticated Users access. IPC clients must not be able to change the Mihomo executable path or otherwise gain LocalSystem privileges. Loopback alone does not authorize controller clients; an unrestricted Mihomo controller can change security-sensitive runtime settings.
+- Target deployment is a single-user desktop PC. The named pipe grants SYSTEM, Administrators and Authenticated Users access so `proxy-tray` works without elevation. IPC clients must not be able to change `mihomo.exe_path`, `mihomo.config_path`, `mihomo.working_dir`, `external_controller`, `external_ui` or `pipe_name`. Providing `controller_secret` via `GetControllerInfo` for local Zashboard access is an explicit, approved design decision; browser-side risks are mitigated by binding only to loopback, requiring a random `secret`, and enforcing strict `external-controller-cors` (no `*`, `allow-private-network: false`).
 - Keep Mihomo executables, configuration and parent directories protected from modification by untrusted users when running as a service.
+- The service generates `runtime.config.yaml` next to the source YAML; both it and `config.toml` contain the controller secret and must reside in protected directories. `GetControllerInfo` exposes that secret to every authorized named-pipe client; CORS is not isolation from local processes. Restrict pipe and file access in multi-user deployments.
 
 ## Critical invariants
 

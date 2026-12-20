@@ -8,7 +8,8 @@ use std::path::Path;
 use std::sync::atomic::AtomicU64;
 use windows::Win32::Storage::FileSystem::{CreateFileW, MoveFileExW, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_NONE, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH};
 use windows::Win32::Foundation::GENERIC_WRITE;
-use proxy_common::ipc::{IpcRequest, IpcResponse};
+use proxy_common::ipc::{ControllerInfo, IpcRequest, IpcResponse};
+use windows::Win32::Security::Cryptography::{BCryptGenRandom, BCRYPT_USE_SYSTEM_PREFERRED_RNG};
 use proxy_common::logging::{LogCategory, LogLevel};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -125,6 +126,42 @@ async fn handle_client(pipe: NamedPipeServer, state: Arc<AppState>) -> Result<()
 mod tests {
     use super::*;
     use proxy_common::config::{RuleAction, RuleEntry, RuleKind};
+
+    #[test]
+    fn controller_ui_installation_requires_index_file() {
+        let dir = std::env::temp_dir().join(format!("vpn-controller-ui-{}", std::process::id()));
+        let ui = dir.join("mihomo").join("ui");
+        std::fs::create_dir_all(&ui).unwrap();
+        let mut config = AppConfig::default();
+        config.mihomo.working_dir = Some("mihomo".into());
+        config.mihomo.external_ui = "ui".into();
+        config.mihomo.external_controller = "127.0.0.1:9090".into();
+        let path = dir.join("config.toml");
+        let info = controller_info(&config, &path).unwrap();
+        assert!(!info.ui_installed);
+        assert_eq!(info.ui_dir, ui.to_string_lossy());
+        std::fs::write(ui.join("index.html"), "").unwrap();
+        assert!(controller_info(&config, &path).unwrap().ui_installed);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn controller_secret_is_persisted_and_reused() {
+        let dir = std::env::temp_dir().join(format!("vpn-controller-secret-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+        let mut config = AppConfig::default();
+        config.mihomo.external_controller = "127.0.0.1:9090".into();
+        let state = AppState::new(path.clone(), config);
+        initialize_controller_secret(&state).unwrap();
+        let secret = state.config.load().mihomo.controller_secret.clone();
+        assert_eq!(secret.len(), 32);
+        assert!(secret.bytes().all(|byte| byte.is_ascii_hexdigit()));
+        assert_eq!(AppConfig::load(&path).unwrap().mihomo.controller_secret, secret);
+        initialize_controller_secret(&state).unwrap();
+        assert_eq!(state.config.load().mihomo.controller_secret, secret);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn update_and_reload_preserve_protected_fields() {
@@ -283,8 +320,52 @@ fn persist_config(path: &Path, config: &AppConfig) -> Result<()> {
     anyhow::bail!("create_temp: unable to create unique temporary config file")
 }
 
+pub(crate) fn initialize_controller_secret(state: &AppState) -> Result<()> {
+    let _guard = state.config_update_lock.lock().unwrap_or_else(|e| e.into_inner());
+    let mut config = (**state.config.load()).clone();
+    if config.mihomo.external_controller.is_empty() || !config.mihomo.controller_secret.is_empty() {
+        return Ok(());
+    }
+    let mut bytes = [0u8; 16];
+    unsafe { BCryptGenRandom(None, &mut bytes, BCRYPT_USE_SYSTEM_PREFERRED_RNG) }
+        .ok().context("generate controller secret")?;
+    let secret: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+    config.mihomo.controller_secret = secret;
+    persist_config(&state.config_path, &config).context("persist controller secret")?;
+    state.config.store(Arc::new(config));
+    Ok(())
+}
+
+fn controller_info(config: &AppConfig, config_path: &Path) -> Result<ControllerInfo> {
+    let cfg = &config.mihomo;
+    let (_, port) = cfg.external_controller.rsplit_once(':').context("invalid controller address")?;
+    let port: u16 = port.parse().context("invalid controller port")?;
+    let controller_url = format!("http://127.0.0.1:{port}");
+    let app_path = std::path::absolute(config_path).context("resolve app config path")?;
+    let base = app_path.parent().context("app config has no parent")?;
+    let resolve = |path: &Path| if path.is_absolute() { path.to_path_buf() } else { base.join(path) };
+    let working_dir = cfg.working_dir.as_deref().map(resolve).unwrap_or_else(|| {
+        resolve(&cfg.config_path).parent().unwrap_or(base).to_path_buf()
+    });
+    let ui_path = Path::new(&cfg.external_ui);
+    let ui_dir = if ui_path.is_absolute() { ui_path.to_path_buf() } else { working_dir.join(ui_path) };
+    let ui_installed = !cfg.external_ui.is_empty() && ui_dir.join("index.html").is_file();
+    let ui_url = format!("{controller_url}/ui/");
+    Ok(ControllerInfo {
+        controller_url,
+        ui_url,
+        secret: cfg.controller_secret.clone(),
+        ui_installed,
+        ui_dir: if cfg.external_ui.is_empty() { String::new() } else { ui_dir.to_string_lossy().into_owned() },
+    })
+}
+
 fn process_request(req: IpcRequest, state: &AppState) -> IpcResponse {
     match req {
+        IpcRequest::GetControllerInfo => match controller_info(&state.config.load(), &state.config_path) {
+            Ok(info) => IpcResponse::ControllerInfo(info),
+            Err(error) => IpcResponse::Error(format!("Controller info unavailable: {error:#}")),
+        },
         IpcRequest::GetStatus => IpcResponse::Status(state.status()),
         IpcRequest::SetEnabled { enabled } => {
             let _guard = state.config_update_lock.lock().unwrap_or_else(|e| e.into_inner());

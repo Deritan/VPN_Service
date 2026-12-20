@@ -150,6 +150,16 @@ fn launch_elevated_inner(args: &str) -> io::Result<()> {
     Ok(())
 }
 
+pub fn open_url(url: &str) -> io::Result<()> {
+    let operation = wide(OsStr::new("open"))?;
+    let url = wide(OsStr::new(url))?;
+    let result = unsafe { ShellExecuteW(ptr::null_mut(), operation.as_ptr(), url.as_ptr(), ptr::null(), ptr::null(), 1) } as isize;
+    if result <= 32 {
+        return Err(io::Error::other(format!("ShellExecuteW failed with code {result}")));
+    }
+    Ok(())
+}
+
 fn open_run_key(access: u32, create: bool) -> io::Result<RegHandle> {
     let key = wide(OsStr::new(RUN_KEY))?;
     let mut result = ptr::null_mut();

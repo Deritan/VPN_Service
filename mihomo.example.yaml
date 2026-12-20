@@ -7,8 +7,8 @@ log-level: info
 ipv6: false
 tun: { enable: false }
 
-# Optional local controller; protect access before enabling it:
-# external-controller: "127.0.0.1:9090"
+# The service generates runtime.config.yaml with controller and security settings.
+# Configure the controller and UI directory in config.toml.
 
 # Replace placeholders with your own proxy settings and change mode to rule.
 # proxies:

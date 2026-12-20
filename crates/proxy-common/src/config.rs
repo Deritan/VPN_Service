@@ -84,12 +84,26 @@ pub struct MihomoConfig {
     pub exe_path: PathBuf,
     pub config_path: PathBuf,
     pub working_dir: Option<PathBuf>,
+    #[serde(default = "default_external_controller")]
+    pub external_controller: String,
+    #[serde(default = "default_external_ui")]
+    pub external_ui: String,
+    #[serde(default)]
+    pub controller_secret: String,
     #[serde(default = "default_true")]
     pub auto_restart: bool,
     #[serde(default = "default_restart_backoff_ms")]
     pub restart_backoff_ms: u64,
     #[serde(default = "default_max_restart_backoff_ms")]
     pub max_restart_backoff_ms: u64,
+}
+
+fn default_external_controller() -> String {
+    "127.0.0.1:9090".into()
+}
+
+fn default_external_ui() -> String {
+    "ui".into()
 }
 
 fn default_true() -> bool {
@@ -110,6 +124,9 @@ impl Default for MihomoConfig {
             exe_path: PathBuf::from(r"C:\Program Files\Mihomo\mihomo.exe"),
             config_path: PathBuf::from(r"C:\Program Files\Mihomo\config.yaml"),
             working_dir: Some(PathBuf::from(r"C:\Program Files\Mihomo")),
+            external_controller: default_external_controller(),
+            external_ui: default_external_ui(),
+            controller_secret: String::new(),
             auto_restart: true,
             restart_backoff_ms: default_restart_backoff_ms(),
             max_restart_backoff_ms: default_max_restart_backoff_ms(),
@@ -183,6 +200,21 @@ impl AppConfig {
                 "pipe_name должен начинаться с \\\\.\\pipe\\".into(),
             ));
         }
+        let valid_controller = self.mihomo.external_controller.rsplit_once(':')
+            .is_some_and(|(host, port)| {
+                (host == "127.0.0.1" || host == "localhost")
+                    && port.parse::<u16>().is_ok_and(|port| port != 0)
+            });
+        if !valid_controller {
+            return Err(ConfigError::Validation(
+                "mihomo.external_controller must use 127.0.0.1 or localhost and a nonzero port".into(),
+            ));
+        }
+        if self.mihomo.external_ui.trim().is_empty() {
+            return Err(ConfigError::Validation(
+                "mihomo.external_ui must not be empty".into(),
+            ));
+        }
         if self.mihomo.restart_backoff_ms == 0 {
             return Err(ConfigError::Validation(
                 "restart_backoff_ms должен быть > 0".into(),
@@ -205,6 +237,27 @@ impl AppConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn controller_configuration_validation_and_roundtrip() {
+        let mut config = AppConfig::default();
+        assert_eq!(config.mihomo.external_controller, "127.0.0.1:9090");
+        assert_eq!(config.mihomo.external_ui, "ui");
+        config.mihomo.external_controller = "localhost:9090".into();
+        config.mihomo.external_ui = "zashboard".into();
+        assert!(config.validate().is_ok());
+        let encoded = toml::to_string(&config).unwrap();
+        let decoded: AppConfig = toml::from_str(&encoded).unwrap();
+        assert_eq!(decoded.mihomo.external_controller, config.mihomo.external_controller);
+        assert_eq!(decoded.mihomo.external_ui, config.mihomo.external_ui);
+        for address in ["0.0.0.0:9090", "127.0.0.2:9090", "127.0.0.1:0", "localhost.evil:9090", "localhost:65536", "localhost"] {
+            config.mihomo.external_controller = address.into();
+            assert!(config.validate().is_err(), "{address}");
+        }
+        config.mihomo.external_controller = default_external_controller();
+        config.mihomo.external_ui = String::new();
+        assert!(config.validate().is_err());
+    }
 
     #[test]
     fn parse_default_and_example_config() {

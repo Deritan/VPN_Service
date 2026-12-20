@@ -58,10 +58,12 @@ fn run_tray_loop(pipe_name: String) -> Result<()> {
     let menu = Menu::new();
     let item_open = MenuItem::new("Открыть настройки и логи", true, None);
     let item_toggle = MenuItem::new("Включить / Выключить прокси", true, None);
+    let item_dashboard = MenuItem::new("Открыть Zashboard", true, None);
     let item_quit = MenuItem::new("Выход", true, None);
 
     menu.append(&item_open)?;
     menu.append(&item_toggle)?;
+    menu.append(&item_dashboard)?;
     menu.append(&item_quit)?;
 
     let icon = create_fallback_icon()?;
@@ -87,6 +89,13 @@ fn run_tray_loop(pipe_name: String) -> Result<()> {
                 }
                 2 => {
                     let _ = client.restart_mihomo();
+                }
+                3 => {
+                    if let Ok(info) = client.get_controller_info() {
+                        if info.ui_installed && !info.ui_url.is_empty() {
+                            let _ = windows_settings::open_url(&info.ui_url);
+                        }
+                    }
                 }
                 _ => {}
             }
@@ -125,6 +134,8 @@ fn run_tray_loop(pipe_name: String) -> Result<()> {
                 open_ui(&mut ui_child);
             } else if event.id == item_toggle.id() {
                 let _ = commands.send(0);
+            } else if event.id == item_dashboard.id() {
+                let _ = commands.send(3);
             } else if event.id == item_quit.id() {
                 if let Some(mut c) = ui_child.take() {
                     let _ = c.kill();

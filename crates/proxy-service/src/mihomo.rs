@@ -180,6 +180,7 @@ pub fn validate_mihomo_yaml(config_path: &Path) -> Result<u16> {
 
     if let Some(bind) = &parsed.bind_address
         && bind != "127.0.0.1"
+        && bind != "localhost"
         && bind != "*"
         && bind != "0.0.0.0"
     {
@@ -214,26 +215,92 @@ fn resolve_mihomo_paths(cfg: &MihomoConfig, app_config_path: &Path) -> Result<Mi
     Ok(resolved)
 }
 
+/// Resolve the UI directory in the same context used by Mihomo.
+pub fn resolve_external_ui_path(cfg: &MihomoConfig, app_config_path: &Path) -> Result<Option<PathBuf>> {
+    let cfg = resolve_mihomo_paths(cfg, app_config_path)?;
+    if cfg.external_ui.is_empty() {
+        return Ok(None);
+    }
+    let path = PathBuf::from(&cfg.external_ui);
+    if path.is_absolute() {
+        Ok(Some(path))
+    } else {
+        Ok(Some(cfg.working_dir.as_deref().or_else(|| cfg.config_path.parent())
+            .context("Mihomo config has no parent directory")?.join(path)))
+    }
+}
+
+fn generate_runtime_yaml(cfg: &MihomoConfig) -> Result<PathBuf> {
+    let source = &cfg.config_path;
+    let runtime = source.parent().context("Mihomo config has no parent directory")?.join("runtime.config.yaml");
+    let source_canonical = std::fs::canonicalize(source)?;
+    if runtime.exists() && std::fs::canonicalize(&runtime)? == source_canonical {
+        bail!("Runtime Mihomo configuration must not overwrite the source configuration");
+    }
+    let raw = std::fs::read_to_string(source)?;
+    let mut yaml: serde_yaml_ng::Value = serde_yaml_ng::from_str(&raw)?;
+    let map = yaml.as_mapping_mut().context("Mihomo configuration must be a YAML mapping")?;
+    let port = if cfg.external_controller.is_empty() {
+        None
+    } else {
+        let (host, port) = cfg.external_controller.rsplit_once(':').context("Invalid external controller address")?;
+        let port: u16 = port.parse().context("Invalid external controller port")?;
+        if !matches!(host, "127.0.0.1" | "localhost") || port == 0 || cfg.controller_secret.is_empty() {
+            bail!("External controller requires a loopback address, a nonzero port and a secret");
+        }
+        Some(port)
+    };
+    let key = |s: &str| serde_yaml_ng::Value::String(s.to_owned());
+    let controller = &cfg.external_controller;
+    let home = cfg.working_dir.as_deref().or_else(|| source.parent()).context("Mihomo config has no parent directory")?;
+    let ui = (!cfg.external_ui.is_empty()).then(|| PathBuf::from(&cfg.external_ui)).map(|path| if path.is_absolute() { path } else { home.join(path) });
+    let ui = ui.as_deref().map(|path| path.to_str().context("UI path is not valid Unicode")).transpose()?.unwrap_or("");
+    map.insert(key("external-controller"), key(&controller));
+    map.insert(key("secret"), key(&cfg.controller_secret));
+    map.insert(key("external-ui"), key(ui));
+    map.insert(key("allow-lan"), serde_yaml_ng::Value::Bool(false));
+    map.insert(key("bind-address"), key("127.0.0.1"));
+    map.insert(key("ipv6"), serde_yaml_ng::Value::Bool(false));
+    let mut tun = serde_yaml_ng::Mapping::new();
+    tun.insert(key("enable"), serde_yaml_ng::Value::Bool(false));
+    map.insert(key("tun"), serde_yaml_ng::Value::Mapping(tun));
+    let mut cors = serde_yaml_ng::Mapping::new();
+    let origins = port.map(|port| vec![key(&format!("http://127.0.0.1:{port}")), key(&format!("http://localhost:{port}"))]).unwrap_or_default();
+    cors.insert(key("allow-origins"), serde_yaml_ng::Value::Sequence(origins));
+    cors.insert(key("allow-private-network"), serde_yaml_ng::Value::Bool(false));
+    map.insert(key("external-controller-cors"), serde_yaml_ng::Value::Mapping(cors));
+    // Unlink an existing runtime file first, so even a hard link cannot overwrite the source.
+    match std::fs::remove_file(&runtime) {
+        Ok(()) => {},
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {},
+        Err(e) => return Err(e).with_context(|| format!("Failed to remove {}", runtime.display())),
+    }
+    use std::io::Write;
+    let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(&runtime)
+        .with_context(|| format!("Failed to create {}", runtime.display()))?;
+    file.write_all(serde_yaml_ng::to_string(&yaml)?.as_bytes())?;
+    Ok(runtime)
+}
+
+fn mihomo_command(cfg: &MihomoConfig, runtime_path: &Path) -> Result<Command> {
+    let home = cfg.working_dir.as_deref().or_else(|| cfg.config_path.parent()).context("Mihomo config has no parent directory")?;
+    let mut cmd = Command::new(&cfg.exe_path);
+    cmd.arg("-d").arg(home).arg("-f").arg(runtime_path).current_dir(home);
+    cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    Ok(cmd)
+}
+
 fn spawn_mihomo(cfg: &MihomoConfig, app_config_path: &Path, manager: &MihomoManager) -> Result<(u32, u16)> {
     let cfg = resolve_mihomo_paths(cfg, app_config_path)?;
     if !cfg.exe_path.exists() {
         bail!("Бинарник mihomo.exe не найден: {}", cfg.exe_path.display());
     }
 
-    let socks_port = validate_mihomo_yaml(&cfg.config_path)?;
+    let runtime_path = generate_runtime_yaml(&cfg)?;
+    let socks_port = validate_mihomo_yaml(&runtime_path)?;
     manager.ensure_job_object()?;
 
-    let mut cmd = Command::new(&cfg.exe_path);
-    cmd.arg("-f").arg(&cfg.config_path);
-    if let Some(dir) = &cfg.working_dir {
-        cmd.current_dir(dir);
-    } else if let Some(parent) = cfg.config_path.parent() {
-        cmd.current_dir(parent);
-    }
-
-    cmd.stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
+    let mut cmd = mihomo_command(&cfg, &runtime_path)?;
 
     let child = cmd
         .spawn()
@@ -400,6 +467,76 @@ mod tests {
         assert_eq!(resolved.exe_path, cfg.exe_path);
         assert_eq!(resolved.config_path, std::env::current_dir().unwrap().join("portable/config.yaml"));
         assert_eq!(resolved.working_dir, None);
+    }
+
+    #[test]
+    fn runtime_yaml_preserves_source_and_overrides_controller_settings() {
+        let dir = std::env::temp_dir().join(format!("mihomo-runtime-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let source = dir.join("config.yaml");
+        let raw = "mixed-port: 10809\nallow-lan: true\nbind-address: 0.0.0.0\nipv6: true\ntun:\n  enable: true\n  stack: system\nproxies:\n  - name: example\n    type: direct\nrules:\n  - DOMAIN,example.com,DIRECT\n  - MATCH,example\nexternal-controller: 0.0.0.0:9090\nsecret: old\nexternal-controller-cors:\n  allow-origins: ['*']\n  allow-private-network: true\n";
+        std::fs::write(&source, raw).unwrap();
+        let cfg = MihomoConfig { config_path: source.clone(), working_dir: Some(dir.clone()), external_controller: "localhost:9090".into(), external_ui: "ui".into(), controller_secret: "test-secret".into(), ..MihomoConfig::default() };
+        let runtime = generate_runtime_yaml(&cfg).unwrap();
+        let yaml: serde_yaml_ng::Value = serde_yaml_ng::from_str(&std::fs::read_to_string(&runtime).unwrap()).unwrap();
+        assert_eq!(std::fs::read_to_string(&source).unwrap(), raw);
+        assert_eq!(yaml["proxies"][0]["name"].as_str(), Some("example"));
+        assert_eq!(yaml["rules"].as_sequence().unwrap(), &vec![serde_yaml_ng::Value::String("DOMAIN,example.com,DIRECT".into()), serde_yaml_ng::Value::String("MATCH,example".into())]);
+        assert_eq!(validate_mihomo_yaml(&runtime).unwrap(), 10809);
+        assert_eq!(yaml["allow-lan"].as_bool(), Some(false));
+        assert_eq!(yaml["bind-address"].as_str(), Some("127.0.0.1"));
+        assert_eq!(yaml["ipv6"].as_bool(), Some(false));
+        assert_eq!(yaml["tun"]["enable"].as_bool(), Some(false));
+        assert_eq!(yaml["tun"].as_mapping().unwrap().len(), 1);
+        assert_eq!(yaml["external-controller"].as_str(), Some("localhost:9090"));
+        assert_eq!(yaml["external-ui"].as_str(), dir.join("ui").to_str());
+        assert_eq!(yaml["external-controller-cors"]["allow-private-network"].as_bool(), Some(false));
+        let origins = yaml["external-controller-cors"]["allow-origins"].as_sequence().unwrap();
+        assert_eq!(origins, &vec![serde_yaml_ng::Value::String("http://127.0.0.1:9090".into()), serde_yaml_ng::Value::String("http://localhost:9090".into())]);
+        assert_eq!(yaml["secret"].as_str(), Some("test-secret"));
+        assert_eq!(resolve_external_ui_path(&cfg, &dir.join("app.toml")).unwrap(), Some(dir.join("ui")));
+        let cmd = mihomo_command(&cfg, &runtime).unwrap();
+        assert_eq!(cmd.get_args().collect::<Vec<_>>(), vec![std::ffi::OsStr::new("-d"), dir.as_os_str(), std::ffi::OsStr::new("-f"), runtime.as_os_str()]);
+        assert_eq!(cmd.get_current_dir(), Some(dir.as_path()));
+        std::fs::remove_file(runtime).unwrap();
+        std::fs::remove_file(source).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn runtime_yaml_rejects_source_collision() {
+        let dir = std::env::temp_dir().join(format!("mihomo-collision-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let source = dir.join("runtime.config.yaml");
+        std::fs::write(&source, "mixed-port: 10809\n").unwrap();
+        let cfg = MihomoConfig { config_path: source.clone(), ..MihomoConfig::default() };
+        assert!(generate_runtime_yaml(&cfg).is_err());
+        assert_eq!(std::fs::read_to_string(&source).unwrap(), "mixed-port: 10809\n");
+        std::fs::remove_file(source).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn accepts_localhost_bind() {
+        let path = std::env::temp_dir().join(format!("mihomo-localhost-{}.yaml", std::process::id()));
+        std::fs::write(&path, "socks-port: 10808\nbind-address: localhost\n").unwrap();
+        assert_eq!(validate_mihomo_yaml(&path).unwrap(), 10808);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn rejects_unprotected_controller() {
+        let dir = std::env::temp_dir().join(format!("mihomo-controller-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let source = dir.join("config.yaml");
+        std::fs::write(&source, "socks-port: 10808\n").unwrap();
+        let mut cfg = MihomoConfig { config_path: source.clone(), external_controller: "127.0.0.1:9090".into(), ..MihomoConfig::default() };
+        assert!(generate_runtime_yaml(&cfg).is_err());
+        cfg.controller_secret = "secret".into();
+        cfg.external_controller = "0.0.0.0:9090".into();
+        assert!(generate_runtime_yaml(&cfg).is_err());
+        std::fs::remove_file(source).unwrap();
+        std::fs::remove_dir(dir).unwrap();
     }
 
     #[test]

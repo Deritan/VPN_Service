@@ -112,6 +112,7 @@ impl AppState {
 }
 
 pub async fn run_core(state: Arc<AppState>) -> Result<()> {
+    pipe_server::initialize_controller_secret(&state)?;
     state.log(
         LogLevel::Info,
         LogCategory::Service,

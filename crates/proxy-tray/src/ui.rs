@@ -2,7 +2,7 @@ use crate::windows_settings::{self, ServiceStatus as WindowsServiceStatus};
 use anyhow::Result;
 use eframe::egui;
 use proxy_common::config::{RuleAction, RuleEntry, RuleKind, RulesConfig};
-use proxy_common::ipc::{AdapterInfo, IpcRequest, IpcResponse, RunningProcess, ServiceStatus};
+use proxy_common::ipc::{AdapterInfo, ControllerInfo, IpcRequest, IpcResponse, RunningProcess, ServiceStatus};
 use proxy_common::logging::{LogCategory, LogEntry};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant};
@@ -35,6 +35,7 @@ enum Command {
     Adapters,
     UpdateAdapters(Vec<String>),
     SystemSettings,
+    ControllerInfo,
     ServiceAction(&'static str),
     Autostart(bool),
 }
@@ -49,6 +50,7 @@ enum Reply {
     AdaptersUpdated(Result<(), String>),
     SystemSettings(Result<WindowsServiceStatus, String>, Result<bool, String>),
     SystemAction(Result<(), String>),
+    ControllerInfo(Result<ControllerInfo, String>),
 }
 
 fn request(client: &PipeClient, request: IpcRequest) -> Result<IpcResponse, String> {
@@ -60,7 +62,7 @@ fn request(client: &PipeClient, request: IpcRequest) -> Result<IpcResponse, Stri
 fn expect_ok(client: &PipeClient, command: IpcRequest) -> Result<(), String> {
     match request(client, command)? {
         IpcResponse::Ok => Ok(()),
-        response => Err(format!("Неожиданный ответ: {response:?}")),
+        _ => Err("Неожиданный ответ службы".into()),
     }
 }
 fn worker(pipe_name: String, commands: Receiver<Command>, replies: Sender<Reply>) {
@@ -81,7 +83,7 @@ fn worker(pipe_name: String, commands: Receiver<Command>, replies: Sender<Reply>
                 Reply::Rules(request(&client, IpcRequest::GetRules).and_then(|response| {
                     match response {
                         IpcResponse::Rules(rules) => Ok(rules),
-                        other => Err(format!("Неожиданный ответ: {other:?}")),
+                        _ => Err("Неожиданный ответ службы".into()),
                     }
                 }))
             }
@@ -89,7 +91,7 @@ fn worker(pipe_name: String, commands: Receiver<Command>, replies: Sender<Reply>
                 Reply::Processes(request(&client, IpcRequest::ListRunningProcesses).and_then(
                     |response| match response {
                         IpcResponse::RunningProcesses(processes) => Ok(processes),
-                        other => Err(format!("Неожиданный ответ: {other:?}")),
+                        _ => Err("Неожиданный ответ службы".into()),
                     },
                 ))
             }
@@ -109,12 +111,13 @@ fn worker(pipe_name: String, commands: Receiver<Command>, replies: Sender<Reply>
             Command::Adapters => Reply::Adapters(
                 request(&client, IpcRequest::ListAdapters).and_then(|response| match response {
                     IpcResponse::Adapters(adapters) => Ok(adapters),
-                    other => Err(format!("Неожиданный ответ: {other:?}")),
+                    _ => Err("Неожиданный ответ службы".into()),
                 }),
             ),
             Command::UpdateAdapters(adapters) => {
                 Reply::AdaptersUpdated(expect_ok(&client, adapter_update_request(adapters)))
             }
+            Command::ControllerInfo => Reply::ControllerInfo(client.get_controller_info().map_err(|e| format!("{e:#}"))),
             Command::SystemSettings => Reply::SystemSettings(
                 windows_settings::service_status().map_err(|e| format!("{e:#}")),
                 windows_settings::autostart_enabled().map_err(|e| format!("{e:#}")),
@@ -242,6 +245,9 @@ struct ProxyUiApp {
     confirm_install: bool,
     install_acknowledged: bool,
     system_message: Option<String>,
+    controller_info: Option<ControllerInfo>,
+    controller_error: Option<String>,
+    key_copied_at: Option<Instant>,
 }
 impl ProxyUiApp {
     fn new(pipe_name: String) -> Self {
@@ -289,6 +295,9 @@ impl ProxyUiApp {
             confirm_install: false,
             install_acknowledged: false,
             system_message: None,
+            controller_info: None,
+            controller_error: None,
+            key_copied_at: None,
         }
     }
     fn send(&self, command: Command) {
@@ -296,6 +305,7 @@ impl ProxyUiApp {
     }
     fn open_settings(&mut self) {
         self.tab = Tab::Settings;
+        if self.status.is_some() { self.send(Command::ControllerInfo); }
         if !self.adapters_dirty && !self.adapters_loading && !self.adapters_applying {
             self.adapters_loading = true;
             self.send(Command::Adapters);
@@ -321,10 +331,13 @@ impl ProxyUiApp {
                         self.send(Command::Processes);
                         self.adapters_loading = true;
                         self.send(Command::Adapters);
+                        self.send(Command::ControllerInfo);
                     }
                 }
                 Reply::Status(Err(e)) => {
                     self.status = None;
+                    self.controller_info = None;
+                    self.controller_error = None;
                     self.connection_error = Some(e);
                 }
                 Reply::Logs(result) => {
@@ -431,6 +444,12 @@ impl ProxyUiApp {
                     }
                     self.system_refresh_at = Some(Instant::now() + Duration::from_secs(2));
                 }
+                Reply::ControllerInfo(result) => match result {
+                    Ok(info) if self.status.is_some() => { self.controller_info = Some(info); self.controller_error = None; }
+                    Ok(_) => {}
+                    Err(e) if self.status.is_some() => { self.controller_info = None; self.controller_error = Some(e); }
+                    Err(_) => {}
+                },
                 Reply::Action(Ok(())) => self.error = None,
                 Reply::Rules(Err(e)) => self.rules_error = Some(e),
                 Reply::Processes(Err(e)) => self.processes_error = Some(e),
@@ -565,6 +584,7 @@ mod tests {
         assert!(matches!(rx.try_recv(), Ok(Command::Rules)));
         assert!(matches!(rx.try_recv(), Ok(Command::Processes)));
         assert!(matches!(rx.try_recv(), Ok(Command::Adapters)));
+        assert!(matches!(rx.try_recv(), Ok(Command::ControllerInfo)));
         tx.send(Reply::Rules(Ok(RulesConfig::default()))).unwrap();
         app.receive();
         assert!(!app.rules.as_ref().unwrap().inherit_children);
@@ -689,6 +709,21 @@ impl eframe::App for ProxyUiApp {
                             .unwrap_or_default(),
                         status.mihomo_restarts
                     ));
+                    let info = self.controller_info.as_ref();
+                    if ui.add_enabled(info.is_some_and(|i| i.ui_installed && !i.ui_url.is_empty()), egui::Button::new("Zashboard")).clicked() {
+                        if let Some(info) = info {
+                            if let Err(e) = windows_settings::open_url(&info.ui_url) { self.error = Some(format!("Не удалось открыть Zashboard: {e}")); }
+                        }
+                    }
+                    if ui.add_enabled(info.is_some_and(|i| !i.secret.is_empty()), egui::Button::new("Копировать ключ")).clicked() {
+                        if let Some(info) = info {
+                            ui.ctx().copy_text(info.secret.clone());
+                            self.key_copied_at = Some(Instant::now());
+                        }
+                    }
+                    if self.key_copied_at.is_some_and(|at| at.elapsed() < Duration::from_secs(3)) {
+                        ui.label("Ключ скопирован");
+                    }
                     if ui.button("Перезапустить Mihomo").clicked() {
                         self.send(Command::Restart);
                     }
@@ -886,6 +921,18 @@ impl eframe::App for ProxyUiApp {
                                 }
                                 if ui.button("Отмена").clicked() { self.confirm_install = false; self.install_acknowledged = false; }
                             });
+                        }
+                        ui.separator();
+                        ui.heading("Zashboard");
+                        if let Some(info) = &self.controller_info {
+                            ui.label(format!("Controller: {}", info.controller_url));
+                            if !info.ui_installed {
+                                notice(ui, format!("Zashboard не установлен. Распакуйте dist.zip в каталог {}, чтобы файл index.html находился непосредственно в этом каталоге.", info.ui_dir), true);
+                            }
+                        } else if let Some(error) = &self.controller_error {
+                            notice(ui, format!("Ошибка контроллера: {error}"), false);
+                        } else {
+                            ui.label("Информация о контроллере недоступна");
                         }
                         ui.separator();
                         ui.heading("Автозапуск");
