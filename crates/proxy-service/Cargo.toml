@@ -19,6 +19,7 @@ crossbeam-channel.workspace = true
 dashmap.workspace = true
 ndisapi.workspace = true
 etherparse.workspace = true
+smoltcp.workspace = true
 hickory-proto.workspace = true
 ferrisetw.workspace = true
 windows.workspace = true
