@@ -2,7 +2,7 @@ use crate::windows_settings::{self, ServiceStatus as WindowsServiceStatus};
 use anyhow::Result;
 use eframe::egui;
 use proxy_common::config::{RuleAction, RuleEntry, RuleKind, RulesConfig};
-use proxy_common::ipc::{AdapterInfo, ControllerInfo, IpcRequest, IpcResponse, RunningProcess, ServiceStatus, SubscriptionStatus, SubscriptionUserInfo};
+use proxy_common::ipc::{AdapterInfo, ControllerInfo, IpcRequest, IpcResponse, RunningProcess, ServiceStatus, SocksListenerInfo, SubscriptionStatus, SubscriptionUserInfo};
 use proxy_common::logging::{LogCategory, LogEntry};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant};
@@ -34,6 +34,7 @@ enum Command {
     Enabled(bool),
     Restart,
     Adapters,
+    SocksListeners,
     UpdateAdapters(Vec<String>),
     SystemSettings,
     ControllerInfo,
@@ -50,6 +51,7 @@ enum Reply {
     Updated(Result<(), String>),
     Action(Result<(), String>),
     Adapters(Result<Vec<AdapterInfo>, String>),
+    SocksListeners(Result<Vec<SocksListenerInfo>, String>),
     AdaptersUpdated(Result<(), String>),
     SystemSettings(Result<WindowsServiceStatus, String>, Result<bool, String>),
     SystemAction(Result<(), String>),
@@ -118,6 +120,12 @@ fn worker(pipe_name: String, commands: Receiver<Command>, replies: Sender<Reply>
             Command::Adapters => Reply::Adapters(
                 request(&client, IpcRequest::ListAdapters).and_then(|response| match response {
                     IpcResponse::Adapters(adapters) => Ok(adapters),
+                    _ => Err("Неожиданный ответ службы".into()),
+                }),
+            ),
+            Command::SocksListeners => Reply::SocksListeners(
+                request(&client, IpcRequest::ListSocksListeners).and_then(|response| match response {
+                    IpcResponse::SocksListeners(listeners) => Ok(listeners),
                     _ => Err("Неожиданный ответ службы".into()),
                 }),
             ),
@@ -261,11 +269,15 @@ struct ProxyUiApp {
     rules_error: Option<String>,
     processes_error: Option<String>,
     adapters_error: Option<String>,
+    listeners_error: Option<String>,
     logs_error: Option<String>,
     error: Option<String>,
     rules: Option<RulesConfig>,
     rules_baseline: Option<RulesConfig>,
     rules_submitted: Option<RulesConfig>,
+    listeners: Vec<SocksListenerInfo>,
+    domain_editor: Option<usize>,
+    domain_input: String,
     processes: Vec<RunningProcess>,
     process_filter: String,
     logs: Vec<LogEntry>,
@@ -323,11 +335,15 @@ impl ProxyUiApp {
             rules_error: None,
             processes_error: None,
             adapters_error: None,
+            listeners_error: None,
             logs_error: None,
             error: None,
             rules: None,
             rules_baseline: None,
             rules_submitted: None,
+            listeners: Vec::new(),
+            domain_editor: None,
+            domain_input: String::new(),
             processes: Vec::new(),
             process_filter: String::new(),
             logs: Vec::new(),
@@ -412,11 +428,13 @@ impl ProxyUiApp {
                         self.rules_error = None;
                         self.processes_error = None;
                         self.adapters_error = None;
+                        self.listeners_error = None;
                         self.logs_error = None;
                         self.send(Command::Rules);
                         self.send(Command::Processes);
                         self.adapters_loading = true;
                         self.send(Command::Adapters);
+                        self.send(Command::SocksListeners);
                         self.send(Command::ControllerInfo);
                         self.load_subscription();
                     }
@@ -448,6 +466,8 @@ impl ProxyUiApp {
                     if !rules_dirty(self.rules.as_ref(), self.rules_baseline.as_ref()) && !self.applying {
                         self.rules = Some(rules.clone());
                         self.rules_baseline = Some(rules);
+                        self.domain_editor = None;
+                        self.domain_input.clear();
                     }
                 }
                 Reply::Processes(Ok(processes)) => {
@@ -481,6 +501,10 @@ impl ProxyUiApp {
                         Err(e) => self.adapters_error = Some(e),
                     }
                 }
+                Reply::SocksListeners(result) => match result {
+                    Ok(listeners) => { self.listeners = listeners; self.listeners_error = None; }
+                    Err(e) => self.listeners_error = Some(e),
+                },
                 Reply::AdaptersUpdated(result) => {
                     self.adapters_applying = false;
                     match result {
@@ -563,6 +587,7 @@ impl ProxyUiApp {
                 Reply::SubscriptionRefreshed(saved, result) => {
                     self.subscription_refreshing = false;
                     if let Some(form) = saved { self.subscription_baseline = Some(form); }
+                    if result.is_ok() { self.send(Command::SocksListeners); }
                     self.subscription_error = result.err().map(|e| format!("Ошибка обновления подписки: {e}"));
                     self.load_subscription();
                     self.send(Command::Status);
@@ -591,6 +616,28 @@ fn rules_dirty(current: Option<&RulesConfig>, baseline: Option<&RulesConfig>) ->
         (Some(current), Some(baseline)) => current.inherit_children != baseline.inherit_children || current.entries != baseline.entries,
         (None, _) => false,
         (Some(_), None) => true,
+    }
+}
+
+fn add_domains(domains: &mut Vec<String>, input: &str) {
+    for part in input.split(|c: char| c == ',' || c.is_whitespace()) {
+        if let Some(domain) = proxy_common::rules::normalize_domain_pattern(part) {
+            if !domains.contains(&domain) {
+                domains.push(domain);
+            }
+        }
+    }
+}
+
+fn socks_port_label(port: Option<u16>, listeners: &[SocksListenerInfo], status_port: Option<u16>) -> String {
+    match port {
+        None => {
+            let default = listeners.iter().find(|listener| listener.is_default).map(|listener| listener.port).or(status_port);
+            default.map(|port| format!("По умолчанию ({port})")).unwrap_or_else(|| "По умолчанию".into())
+        }
+        Some(port) => listeners.iter().find(|listener| listener.port == port)
+            .map(|listener| format!("{} ({port})", listener.name))
+            .unwrap_or_else(|| format!("Порт {port} (не найден)")),
     }
 }
 
@@ -707,6 +754,25 @@ mod tests {
     use super::*;
 
     #[test]
+    fn domain_input_normalizes_and_deduplicates() {
+        let mut domains = vec!["existing.example".into()];
+        add_domains(&mut domains, " EXAMPLE.COM., example.com\nOther.Net.  EXISTING.EXAMPLE, . ");
+        assert_eq!(domains, ["existing.example", "example.com", "other.net"]);
+    }
+
+    #[test]
+    fn socks_labels_cover_default_known_and_missing_ports() {
+        let listeners = vec![
+            SocksListenerInfo { name: "Default".into(), port: 7891, is_default: true },
+            SocksListenerInfo { name: "discord".into(), port: 7892, is_default: false },
+        ];
+        assert_eq!(socks_port_label(None, &listeners, None), "По умолчанию (7891)");
+        assert_eq!(socks_port_label(Some(7892), &listeners, None), "discord (7892)");
+        assert_eq!(socks_port_label(Some(9999), &listeners, None), "Порт 9999 (не найден)");
+        assert_eq!(socks_port_label(None, &[], Some(1080)), "По умолчанию (1080)");
+    }
+
+    #[test]
     fn subscription_traffic_and_expiry_formatting() {
         assert_eq!(format_traffic(1_048_576), "1.00 МиБ");
         assert_eq!(format_traffic(1_610_612_736), "1.50 ГиБ");
@@ -761,6 +827,13 @@ mod tests {
         assert!(app.subscription_error.as_deref().unwrap().contains("failure"));
         assert!(matches!(rx.try_recv(), Ok(Command::Subscription)));
         assert!(matches!(rx.try_recv(), Ok(Command::Status)));
+        tx.send(Reply::Subscription(Ok(SubscriptionStatus::default()))).unwrap();
+        app.receive();
+        tx.send(Reply::SubscriptionRefreshed(None, Ok(()))).unwrap();
+        app.receive();
+        assert!(matches!(rx.try_recv(), Ok(Command::SocksListeners)));
+        assert!(matches!(rx.try_recv(), Ok(Command::Subscription)));
+        assert!(matches!(rx.try_recv(), Ok(Command::Status)));
     }
 
     #[test]
@@ -800,6 +873,7 @@ mod tests {
         assert!(matches!(rx.try_recv(), Ok(Command::Rules)));
         assert!(matches!(rx.try_recv(), Ok(Command::Processes)));
         assert!(matches!(rx.try_recv(), Ok(Command::Adapters)));
+        assert!(matches!(rx.try_recv(), Ok(Command::SocksListeners)));
         assert!(matches!(rx.try_recv(), Ok(Command::ControllerInfo)));
         assert!(matches!(rx.try_recv(), Ok(Command::Subscription)));
         tx.send(Reply::Rules(Ok(RulesConfig::default()))).unwrap();
@@ -967,7 +1041,7 @@ impl eframe::App for ProxyUiApp {
                     }
                 });
             }
-            for error in unique_errors([&self.connection_error, &self.error, &self.rules_error, &self.processes_error, &self.adapters_error, &self.logs_error]) {
+            for error in unique_errors([&self.connection_error, &self.error, &self.rules_error, &self.processes_error, &self.adapters_error, &self.listeners_error, &self.logs_error]) {
                 notice(ui, error.to_owned(), false);
             }
             ui.separator();
@@ -986,6 +1060,12 @@ impl eframe::App for ProxyUiApp {
                         ui.text_edit_singleline(&mut self.process_filter);
                         if ui.button("Обновить").clicked() {
                             self.send(Command::Processes);
+                            self.send(Command::Rules);
+                            self.send(Command::SocksListeners);
+                            if !self.adapters_loading && !self.adapters_applying {
+                                self.adapters_loading = true;
+                                self.send(Command::Adapters);
+                            }
                         }
                     });
                     if let Some(rules) = &mut self.rules {
@@ -1013,6 +1093,8 @@ impl eframe::App for ProxyUiApp {
                                         .unwrap_or(process.is_proxied);
                                     if ui.checkbox(&mut checked, label).changed() {
                                         set_process_rule(rules, process, checked);
+                                        self.domain_editor = None;
+                                        self.domain_input.clear();
                                     }
                                 }
                             });
@@ -1024,9 +1106,9 @@ impl eframe::App for ProxyUiApp {
                             .max_height(180.0)
                             .show(ui, |ui| {
                                 for (i, rule) in rules.entries.iter_mut().enumerate() {
-                                    ui.horizontal(|ui| {
+                                    ui.horizontal_wrapped(|ui| {
                                         ui.label(format!("{:?}", rule.kind));
-                                        ui.text_edit_singleline(&mut rule.pattern);
+                                        ui.add(egui::TextEdit::singleline(&mut rule.pattern).desired_width(150.0));
                                         egui::ComboBox::from_id_salt(("action", i))
                                             .selected_text(format!("{:?}", rule.action))
                                             .show_ui(ui, |ui| {
@@ -1041,15 +1123,56 @@ impl eframe::App for ProxyUiApp {
                                                     "Direct",
                                                 );
                                             });
-                                        if ui.button("✕").on_hover_text("Удалить").clicked()
-                                        {
+                                        if rule.action == RuleAction::Proxy {
+                                            let default_port = self.status.as_ref().and_then(|status| status.mihomo_socks_port);
+                                            egui::ComboBox::from_id_salt(("socks_port", i))
+                                                .selected_text(socks_port_label(rule.socks_port, &self.listeners, default_port))
+                                                .show_ui(ui, |ui| {
+                                                    ui.selectable_value(&mut rule.socks_port, None, socks_port_label(None, &self.listeners, default_port));
+                                                    for listener in self.listeners.iter().filter(|listener| !listener.is_default) {
+                                                        ui.selectable_value(&mut rule.socks_port, Some(listener.port), format!("{} ({})", listener.name, listener.port));
+                                                    }
+                                                });
+                                            let label = if rule.domains.is_empty() { "Домены: Все".to_owned() } else { format!("Домены: {}", rule.domains.len()) };
+                                            if ui.button(label).clicked() {
+                                                self.domain_editor = if self.domain_editor == Some(i) { None } else { Some(i) };
+                                                self.domain_input.clear();
+                                            }
+                                        }
+                                        if ui.button("✕").on_hover_text("Удалить").clicked() {
                                             remove = Some(i);
                                         }
                                     });
+                                    if rule.action == RuleAction::Proxy && self.domain_editor == Some(i) {
+                                        ui.indent(("domains", i), |ui| {
+                                            ui.label("Пустой список: весь трафик программы через прокси. Иначе через прокси идут только указанные домены, остальное DIRECT.");
+                                            ui.horizontal(|ui| {
+                                                let input = ui.add(egui::TextEdit::singleline(&mut self.domain_input).hint_text("gravityshavings.net"));
+                                                let enter = input.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
+                                                if ui.button("Добавить").clicked() || enter {
+                                                    add_domains(&mut rule.domains, &self.domain_input);
+                                                    self.domain_input.clear();
+                                                }
+                                            });
+                                            let mut delete = None;
+                                            ui.horizontal_wrapped(|ui| {
+                                                for (index, domain) in rule.domains.iter().enumerate() {
+                                                    ui.label(domain);
+                                                    if ui.small_button("×").on_hover_text("Удалить домен").clicked() { delete = Some(index); }
+                                                }
+                                            });
+                                            if let Some(index) = delete { rule.domains.remove(index); }
+                                            if ui.button("Очистить (весь трафик)").clicked() { rule.domains.clear(); }
+                                        });
+                                    }
                                 }
                             });
                         if let Some(i) = remove {
                             rules.entries.remove(i);
+                            self.domain_editor = self.domain_editor.and_then(|index| {
+                                if index == i { None } else if index > i { Some(index - 1) } else { Some(index) }
+                            });
+                            self.domain_input.clear();
                         }
                         ui.horizontal_wrapped(|ui| {
                             if ui.button("Добавить .exe").clicked() {
