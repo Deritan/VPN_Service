@@ -14,21 +14,22 @@ pub struct InboundUdpPacket {
     pub meta: FrameMeta,
     pub pid: u32,
     pub exe_name: String,
+    pub socks_port: Option<u16>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-struct SessionKey { adapter: usize, source: SocketAddrV4 }
+struct SessionKey { adapter: usize, source: SocketAddrV4, socks_port: u16 }
 
 struct Datagram { destination: SocketAddrV4, payload: Vec<u8>, meta: FrameMeta }
 
-fn parse_packet(packet: &InboundUdpPacket) -> Option<(SessionKey, Datagram)> {
+fn parse_packet(packet: &InboundUdpPacket, socks_port: u16) -> Option<(SessionKey, Datagram)> {
     let parsed = etherparse::SlicedPacket::from_ip(&packet.frame).ok()?;
     let ip = match parsed.net? { etherparse::NetSlice::Ipv4(ip) => ip, _ => return None };
     if ip.header().more_fragments() || ip.header().fragments_offset().value() != 0 { return None; }
     let udp = match parsed.transport? { etherparse::TransportSlice::Udp(udp) => udp, _ => return None };
     let source = SocketAddrV4::new(ip.header().source().into(), udp.source_port());
     let destination = SocketAddrV4::new(ip.header().destination().into(), udp.destination_port());
-    Some((SessionKey { adapter: packet.meta.adapter_idx, source }, Datagram { destination, payload: udp.payload().to_vec(), meta: packet.meta }))
+    Some((SessionKey { adapter: packet.meta.adapter_idx, source, socks_port }, Datagram { destination, payload: udp.payload().to_vec(), meta: packet.meta }))
 }
 
 fn reply_frame(source: SocketAddrV4, destination: SocketAddrV4, payload: &[u8], meta: FrameMeta) -> Option<EthernetFrame> {
@@ -144,10 +145,10 @@ impl UdpProxyRuntime {
                     }
                     packet = receiver.recv() => {
                         let Some(packet) = packet else { break; };
-                        let Some((key, datagram)) = parse_packet(&packet) else { continue; };
+                        let Some(port) = packet.socks_port.or_else(|| socks_port()) else { continue; };
+                        let Some((key, datagram)) = parse_packet(&packet, port) else { continue; };
                         if sessions.get(&key).is_some_and(|s| s.is_closed()) { sessions.remove(&key); }
                         if !sessions.contains_key(&key) {
-                            let Some(port) = socks_port() else { continue; };
                             let (tx, rx) = mpsc::channel(128);
                             on_session(packet.pid, &packet.exe_name, datagram.destination);
                             sessions.insert(key, tx);
@@ -196,6 +197,19 @@ mod tests {
         assert_eq!(udp.payload(), b"abc");
     }
 
+    #[test]
+    fn session_keys_isolate_selected_ports() {
+        let meta = FrameMeta { adapter_idx: 9, source_mac: [1; 6], destination_mac: [2; 6] };
+        let mut frame = Vec::new();
+        etherparse::PacketBuilder::ipv4([192, 0, 2, 10], [198, 51, 100, 1], 64)
+            .udp(40000, 123).write(&mut frame, b"test").unwrap();
+        let packet = InboundUdpPacket { frame, meta, pid: 42, exe_name: "example.exe".into(), socks_port: None };
+        let (first, _) = parse_packet(&packet, 1080).unwrap();
+        let (second, _) = parse_packet(&packet, 1081).unwrap();
+        assert_ne!(first, second);
+        assert_eq!(first, parse_packet(&packet, 1080).unwrap().0);
+    }
+
     #[tokio::test]
     async fn runtime_reuses_session_and_closes_on_stop() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -239,7 +253,7 @@ mod tests {
             let mut frame = Vec::new();
             etherparse::PacketBuilder::ipv4([192, 0, 2, 10], destination.ip().octets(), 64)
                 .udp(40000, destination.port()).write(&mut frame, &[index as u8]).unwrap();
-            runtime.sender().send(InboundUdpPacket { frame, meta, pid: 42, exe_name: "example.exe".into() }).await.unwrap();
+            runtime.sender().send(InboundUdpPacket { frame, meta, pid: 42, exe_name: "example.exe".into(), socks_port: None }).await.unwrap();
         }
         let event = timeout(Duration::from_secs(3), sessions_rx.recv()).await.unwrap().unwrap();
         assert_eq!(event, (42, "example.exe".to_owned(), destinations[0]));

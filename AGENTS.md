@@ -14,7 +14,7 @@ A transparent per-process proxy router targeting Windows 11 Pro 24H2 (build 2610
 ## Hard constraints
 
 - No Wintun, TUN, TAP or other virtual network adapters; no Fake-IP.
-- Select PROXY versus DIRECT by process, not domain lists or geosite rules.
+- Primary routing selection is by process (not global geosite lists); individual process rules may optionally narrow proxying to specific domains (matching resolved IPv4s while keeping all other traffic of that process DIRECT) and select a specific local loopback Mihomo SOCKS5 listener port.
 - Do not disable Windows `Dnscache`, inject DLLs, hook APIs or develop a custom kernel driver.
 - Target deployment is a single-user desktop PC. The named pipe grants SYSTEM, Administrators and Authenticated Users access so `proxy-tray` works without elevation. IPC clients must not be able to change `mihomo.exe_path`, `mihomo.config_path`, `mihomo.working_dir`, `external_controller`, `external_ui` or `pipe_name`. Providing `controller_secret` via `GetControllerInfo` for local Zashboard access is an explicit, approved design decision; browser-side risks are mitigated by binding only to loopback, requiring a random `secret`, and enforcing strict `external-controller-cors` (no `*`, `allow-private-network: false`).
 - Keep Mihomo executables, configuration and parent directories protected from modification by untrusted users when running as a service.

@@ -210,13 +210,37 @@ pub struct RuleEntry {
     pub kind: RuleKind,
     pub pattern: String,
     pub action: RuleAction,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub socks_port: Option<u16>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub domains: Vec<String>,
+}
+
+impl RulesConfig {
+    pub fn normalize_and_validate(&mut self) -> Result<(), ConfigError> {
+        for entry in &mut self.entries {
+            if entry.pattern.trim().is_empty() || entry.pattern.contains('\0') {
+                return Err(ConfigError::Validation("Rule patterns must not be empty or contain NUL".into()));
+            }
+            if entry.socks_port == Some(0) {
+                return Err(ConfigError::Validation("Rule socks_port must be nonzero".into()));
+            }
+            entry.domains = entry.domains.iter()
+                .filter_map(|domain| crate::rules::normalize_domain_pattern(domain))
+                .collect();
+            entry.domains.sort_unstable();
+            entry.domains.dedup();
+        }
+        Ok(())
+    }
 }
 
 impl AppConfig {
     pub fn load(path: &Path) -> Result<Self, ConfigError> {
         let content =
             std::fs::read_to_string(path).map_err(|e| ConfigError::Io(path.to_path_buf(), e))?;
-        let cfg: Self = toml::from_str(&content)?;
+        let mut cfg: Self = toml::from_str(&content)?;
+        cfg.rules.normalize_and_validate()?;
         cfg.validate()?;
         Ok(cfg)
     }
@@ -235,6 +259,7 @@ impl AppConfig {
 
     pub fn validate(&self) -> Result<(), ConfigError> {
         self.subscription.validate()?;
+        self.rules.clone().normalize_and_validate()?;
         if !self.pipe_name.starts_with(r"\\.\pipe\") {
             return Err(ConfigError::Validation(
                 "pipe_name должен начинаться с \\\\.\\pipe\\".into(),
@@ -277,6 +302,24 @@ impl AppConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rule_fields_default_normalize_and_validate() {
+        let mut rules: RulesConfig = toml::from_str("[[entries]]\nkind = 'exe_name'\npattern = 'app.exe'\naction = 'proxy'\n").unwrap();
+        assert_eq!(rules.entries[0].socks_port, None);
+        assert!(rules.entries[0].domains.is_empty());
+        rules.entries[0].socks_port = Some(7891);
+        rules.entries[0].domains = vec![" Example.COM. ".into(), "example.com".into(), "bad..Example".into(), "  ".into(), ".".into()];
+        rules.normalize_and_validate().unwrap();
+        assert_eq!(rules.entries[0].domains, ["bad..example", "example.com"]);
+        let decoded: RulesConfig = toml::from_str(&toml::to_string(&rules).unwrap()).unwrap();
+        assert_eq!(decoded.entries, rules.entries);
+        rules.entries[0].socks_port = Some(0);
+        assert!(rules.normalize_and_validate().is_err());
+        rules.entries[0].socks_port = None;
+        rules.entries[0].domains = vec!["bad..example".into()];
+        assert!(rules.normalize_and_validate().is_ok());
+    }
 
     #[test]
     fn subscription_defaults_roundtrip_and_url_validation() {

@@ -132,6 +132,41 @@ mod tests {
     use proxy_common::config::{RuleAction, RuleEntry, RuleKind};
 
     #[test]
+    fn list_socks_listeners_reads_runtime_configuration() {
+        let dir = std::env::temp_dir().join(format!("vpn-listeners-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut config = AppConfig::default();
+        config.mihomo.config_path = "config.yaml".into();
+        let state = AppState::new(dir.join("app.toml"), config);
+        assert!(matches!(process_request(IpcRequest::ListSocksListeners, &state), IpcResponse::Error(_)));
+        std::fs::write(dir.join("runtime.config.yaml"), "socks-port: 1080\nlisteners:\n  - {name: node, type: socks, listen: 127.0.0.1, port: 1081}\n").unwrap();
+        match process_request(IpcRequest::ListSocksListeners, &state) {
+            IpcResponse::SocksListeners(listeners) => {
+                assert_eq!(listeners.len(), 2);
+                assert_eq!(listeners[1].name, "node");
+                assert_eq!(listeners[1].port, 1081);
+            }
+            response => panic!("unexpected response: {response:?}"),
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn update_rules_normalizes_and_rejects_invalid_entries() {
+        let dir = std::env::temp_dir().join(format!("vpn-rule-normalization-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+        let state = AppState::new(path, AppConfig::default());
+        let mut entry = RuleEntry { kind: RuleKind::ExeName, pattern: "test.exe".into(), action: RuleAction::Proxy, socks_port: Some(1765), domains: vec!["Example.COM".into(), "example.com".into()] };
+        assert!(matches!(process_request(IpcRequest::UpdateRules { entries: vec![entry.clone()], inherit_children: true }, &state), IpcResponse::Ok));
+        assert_eq!(state.config.load().rules.entries[0].domains, vec!["example.com"]);
+        entry.socks_port = Some(0);
+        assert!(matches!(process_request(IpcRequest::UpdateRules { entries: vec![entry], inherit_children: true }, &state), IpcResponse::Error(_)));
+        assert_eq!(state.config.load().rules.entries[0].socks_port, Some(1765));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn controller_ui_installation_requires_index_file() {
         let dir = std::env::temp_dir().join(format!("vpn-controller-ui-{}", std::process::id()));
         let ui = dir.join("mihomo").join("ui");
@@ -176,7 +211,7 @@ mod tests {
         original.save(&path).unwrap();
         let state = AppState::new(path.clone(), original.clone());
         assert!(matches!(process_request(IpcRequest::SetEnabled { enabled: false }, &state), IpcResponse::Ok));
-        let entries = vec![RuleEntry { kind: RuleKind::ExeName, pattern: "test.exe".into(), action: RuleAction::Proxy }];
+        let entries = vec![RuleEntry { kind: RuleKind::ExeName, pattern: "test.exe".into(), action: RuleAction::Proxy, socks_port: None, domains: vec![] }];
         assert!(matches!(process_request(IpcRequest::UpdateRules { entries: entries.clone(), inherit_children: false }, &state), IpcResponse::Ok));
         let live = state.config.load_full();
         let persisted = AppConfig::load(&path).unwrap();
@@ -266,7 +301,7 @@ mod tests {
         assert!(status.status.success(), "{}", String::from_utf8_lossy(&status.stderr));
         assert!(reject_reparse_point(&link).is_err());
         let state = AppState::new(link.clone(), AppConfig::default());
-        let response = process_request(IpcRequest::UpdateRules { entries: vec![RuleEntry { kind: RuleKind::ExeName, pattern: "test.exe".into(), action: RuleAction::Proxy }], inherit_children: false }, &state);
+        let response = process_request(IpcRequest::UpdateRules { entries: vec![RuleEntry { kind: RuleKind::ExeName, pattern: "test.exe".into(), action: RuleAction::Proxy, socks_port: None, domains: vec![] }], inherit_children: false }, &state);
         assert!(matches!(response, IpcResponse::Error(ref message) if message.contains("check_reparse target")));
         assert!(state.config.load().rules.entries.is_empty());
         std::fs::remove_dir(&link).unwrap();
@@ -280,7 +315,7 @@ mod tests {
         let original = AppConfig::default();
         original.save(&path).unwrap();
         let state = AppState::new(path.clone(), original);
-        let entries = vec![RuleEntry { kind: RuleKind::ExeName, pattern: "test.exe".into(), action: RuleAction::Proxy }];
+        let entries = vec![RuleEntry { kind: RuleKind::ExeName, pattern: "test.exe".into(), action: RuleAction::Proxy, socks_port: None, domains: vec![] }];
         let response = process_request(IpcRequest::UpdateRules { entries: entries.clone(), inherit_children: false }, &state);
         assert!(matches!(response, IpcResponse::Ok), "{response:?}");
         assert_eq!(AppConfig::load(&path).unwrap().rules.entries, entries);
@@ -292,7 +327,7 @@ mod tests {
         let path = std::env::temp_dir().join(format!("vpn-missing-{}-config.toml", std::process::id()));
         let _ = std::fs::remove_file(&path);
         let state = AppState::new(path.clone(), AppConfig::default());
-        let response = process_request(IpcRequest::UpdateRules { entries: vec![RuleEntry { kind: RuleKind::ExeName, pattern: "test.exe".into(), action: RuleAction::Proxy }], inherit_children: false }, &state);
+        let response = process_request(IpcRequest::UpdateRules { entries: vec![RuleEntry { kind: RuleKind::ExeName, pattern: "test.exe".into(), action: RuleAction::Proxy, socks_port: None, domains: vec![] }], inherit_children: false }, &state);
         assert!(matches!(response, IpcResponse::Ok));
         assert_eq!(state.config.load().rules.entries.len(), 1);
         assert_eq!(AppConfig::load(&path).unwrap().rules.entries.len(), 1);
@@ -394,6 +429,19 @@ fn process_request(req: IpcRequest, state: &AppState) -> IpcResponse {
             Ok(info) => IpcResponse::ControllerInfo(info),
             Err(error) => IpcResponse::Error(format!("Controller info unavailable: {error:#}")),
         },
+        IpcRequest::ListSocksListeners => {
+            let _guard = state.config_update_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let result = (|| -> Result<_> {
+                let cfg = crate::mihomo::resolve_mihomo_paths(&state.config.load().mihomo, &state.config_path)?;
+                let runtime = cfg.config_path.parent().context("Mihomo config has no parent directory")?.join("runtime.config.yaml");
+                let raw = std::fs::read_to_string(runtime).context("read runtime Mihomo configuration")?;
+                crate::mihomo::socks_listeners_from_yaml(&raw)
+            })();
+            match result {
+                Ok(listeners) => IpcResponse::SocksListeners(listeners),
+                Err(error) => IpcResponse::Error(format!("SOCKS listeners unavailable: {error:#}")),
+            }
+        }
         IpcRequest::GetStatus => IpcResponse::Status(state.status()),
         IpcRequest::GetSubscription => IpcResponse::SubscriptionStatus(state.subscription.status(&state.config.load().subscription)),
         IpcRequest::UpdateSubscriptionSettings { url, auto_update_hours } => {
@@ -463,10 +511,10 @@ fn process_request(req: IpcRequest, state: &AppState) -> IpcResponse {
         IpcRequest::UpdateRules { entries, inherit_children } => {
             let _guard = state.config_update_lock.lock().unwrap_or_else(|e| e.into_inner());
             let mut config = (**state.config.load()).clone();
-            if entries.iter().any(|entry| entry.pattern.trim().is_empty() || entry.pattern.contains('\0')) {
-                return IpcResponse::Error("Rule patterns must not be empty or contain NUL".into());
-            }
             config.rules = RulesConfig { entries, inherit_children };
+            if let Err(error) = config.rules.normalize_and_validate() {
+                return IpcResponse::Error(format!("Invalid rules: {error}"));
+            }
             match persist_config(&state.config_path, &config) {
                 Ok(()) => { state.config.store(Arc::new(config)); state.process_table.invalidate_rules_cache(); IpcResponse::Ok }
                 Err(e) => IpcResponse::Error(format!("Ошибка сохранения конфига: {e:#}")),

@@ -12,14 +12,15 @@
 //! * детектор AutoDoH в реестре Windows 11 для активных адаптеров.
 
 use anyhow::{Context, Result, anyhow, bail};
+use arc_swap::ArcSwap;
 use hickory_proto::op::{Edns, Message, MessageType, OpCode, Query, ResponseCode};
 use hickory_proto::rr::{DNSClass, RData, RecordType};
 use proxy_common::config::RuleAction;
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpStream};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{ERROR_BUFFER_OVERFLOW, ERROR_NO_MORE_ITEMS, ERROR_SUCCESS};
@@ -574,6 +575,97 @@ fn min_cache_ttl(msg: &Message) -> Option<u32> {
         .min()
 }
 
+/// Lock-free reader snapshot of IPv4-to-query-domain associations.
+/// `insert_from_message` must be called by a single DNS worker.
+pub struct DomainIpCache {
+    snapshot: ArcSwap<HashMap<Ipv4Addr, Vec<(String, Instant)>>>,
+    max_entries: usize,
+}
+
+impl DomainIpCache {
+    /// Limits the total number of IPv4/domain associations (minimum one).
+    pub fn new(max_entries: usize) -> Self {
+        Self {
+            snapshot: ArcSwap::from_pointee(HashMap::new()),
+            max_entries: max_entries.max(1),
+        }
+    }
+
+    /// Call with the original response, before its TTLs are rewritten.
+    pub fn insert_from_message(&self, domain: &str, message: &Message, now: Instant) {
+        if message.metadata.message_type != MessageType::Response
+            || message.metadata.response_code != ResponseCode::NoError
+            || message.metadata.truncation
+        {
+            return;
+        }
+        let Some(domain) = proxy_common::rules::normalize_domain_pattern(domain) else {
+            return;
+        };
+        if domain.starts_with("*.") {
+            return;
+        }
+        let mut map = (**self.snapshot.load()).clone();
+        map.retain(|_, entries| {
+            entries.retain(|(_, expiry)| *expiry > now);
+            !entries.is_empty()
+        });
+        let mut count: usize = map.values().map(Vec::len).sum();
+        for record in &message.answers {
+            let RData::A(address) = &record.data else {
+                continue;
+            };
+            let Some(expiry) = now.checked_add(Duration::from_secs(u64::from(record.ttl.max(600))))
+            else {
+                continue;
+            };
+            if let Some(entry) = map
+                .get_mut(&address.0)
+                .and_then(|entries| entries.iter_mut().find(|(name, _)| *name == domain))
+            {
+                entry.1 = entry.1.max(expiry);
+                continue;
+            }
+            if count == self.max_entries {
+                let oldest = map
+                    .iter()
+                    .flat_map(|(ip, entries)| {
+                        entries
+                            .iter()
+                            .enumerate()
+                            .map(move |(index, (_, expiry))| (*ip, index, *expiry))
+                    })
+                    .min_by_key(|(_, _, expiry)| *expiry);
+                if let Some((ip, index, _)) = oldest {
+                    let entries = map.get_mut(&ip).unwrap();
+                    entries.swap_remove(index);
+                    if entries.is_empty() {
+                        map.remove(&ip);
+                    }
+                    count -= 1;
+                }
+            }
+            map.entry(address.0)
+                .or_default()
+                .push((domain.clone(), expiry));
+            count += 1;
+        }
+        self.snapshot.store(Arc::new(map));
+    }
+
+    /// Matches live associations without locking or modifying the snapshot.
+    pub fn matches(&self, ip: Ipv4Addr, patterns: &[String], now: Instant) -> bool {
+        self.snapshot.load().get(&ip).is_some_and(|entries| {
+            entries.iter().any(|(domain, expiry)| {
+                *expiry > now
+                    && patterns
+                        .iter()
+                        .any(|pattern| proxy_common::rules::domain_matches(pattern, domain))
+            })
+        })
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Изолированные RAM-кэши PROXY / DIRECT
 // ---------------------------------------------------------------------------
@@ -607,7 +699,7 @@ struct CacheEntry {
 }
 
 struct CacheSide {
-    map: Mutex<HashMap<CacheKey, CacheEntry>>,
+    map: Mutex<HashMap<(Option<u16>, CacheKey), CacheEntry>>,
 }
 
 impl CacheSide {
@@ -648,16 +740,32 @@ impl DnsCache {
 
     /// Возвращает копию сообщения с TTL, уменьшенными на прошедшее время (не менее 1).
     pub fn get(&self, action: RuleAction, key: &CacheKey, now: Instant) -> Option<Message> {
-        let mut map = self.side(action).map.lock().ok()?;
-        let expired = match map.get(key) {
+        self.get_from_side(self.side(action), None, key, now)
+    }
+
+    /// Looks up a PROXY response for the actual SOCKS listener port.
+    pub fn get_proxy(&self, port: u16, key: &CacheKey, now: Instant) -> Option<Message> {
+        self.get_from_side(&self.proxy, Some(port), key, now)
+    }
+
+    fn get_from_side(
+        &self,
+        side: &CacheSide,
+        port: Option<u16>,
+        key: &CacheKey,
+        now: Instant,
+    ) -> Option<Message> {
+        let mut map = side.map.lock().ok()?;
+        let key = (port, key.clone());
+        let expired = match map.get(&key) {
             Some(entry) => entry.expires_at <= now,
             None => return None,
         };
         if expired {
-            map.remove(key);
+            map.remove(&key);
             return None;
         }
-        let entry = map.get(key)?;
+        let entry = map.get(&key)?;
         let elapsed = now
             .saturating_duration_since(entry.inserted_at)
             .as_secs()
@@ -676,6 +784,22 @@ impl DnsCache {
 
     /// Кладёт ответ в кэш выбранной стороны с original TTL (срок жизни = минимальный TTL записей).
     pub fn insert(&self, action: RuleAction, key: CacheKey, message: Message, now: Instant) {
+        self.insert_into_side(self.side(action), None, key, message, now);
+    }
+
+    /// Caches a PROXY response for the actual SOCKS listener port.
+    pub fn insert_proxy(&self, port: u16, key: CacheKey, message: Message, now: Instant) {
+        self.insert_into_side(&self.proxy, Some(port), key, message, now);
+    }
+
+    fn insert_into_side(
+        &self,
+        side: &CacheSide,
+        port: Option<u16>,
+        key: CacheKey,
+        message: Message,
+        now: Instant,
+    ) {
         // Ошибочные ответы не кэшируем.
         match message.metadata.response_code {
             ResponseCode::NoError | ResponseCode::NXDomain => {}
@@ -688,9 +812,10 @@ impl DnsCache {
         let expires_at = now + Duration::from_secs(ttl as u64);
         let max_entries = self.max_entries.load(Ordering::Relaxed).max(1);
 
-        let Ok(mut map) = self.side(action).map.lock() else {
+        let Ok(mut map) = side.map.lock() else {
             return;
         };
+        let key = (port, key);
         map.retain(|_, e| e.expires_at > now);
         if map.len() >= max_entries && !map.contains_key(&key) {
             if let Some(oldest_key) = map
@@ -1435,6 +1560,40 @@ mod tests {
     use std::thread::JoinHandle;
 
     #[test]
+    fn domain_ip_cache_ttl_patterns_and_capacity() {
+        let now = Instant::now();
+        let ip = Ipv4Addr::new(1, 2, 3, 4);
+        let response = |ttl| {
+            let mut message = Message::response(1, OpCode::Query);
+            message.answers.push(Record::from_rdata(
+                Name::from_ascii("alias.example.").unwrap(),
+                ttl,
+                RData::A(hickory_proto::rr::rdata::A(ip)),
+            ));
+            message
+        };
+        let cache = DomainIpCache::new(2);
+        cache.insert_from_message("A.Example.", &response(1), now);
+        cache.insert_from_message("b.example", &response(900), now);
+        let patterns = vec!["example".to_string()];
+        assert!(cache.matches(ip, &patterns, now + Duration::from_secs(599)));
+        assert!(!cache.matches(ip, &["a.example".into()], now + Duration::from_secs(600)));
+        assert!(cache.matches(ip, &["b.example".into()], now + Duration::from_secs(899)));
+        assert!(!cache.matches(ip, &patterns, now + Duration::from_secs(900)));
+        cache.insert_from_message("c.example", &response(1000), now);
+        assert!(!cache.matches(ip, &["a.example".into()], now));
+        assert!(cache.matches(ip, &["c.example".into()], now));
+        assert_eq!(
+            cache.snapshot.load().values().map(Vec::len).sum::<usize>(),
+            2
+        );
+        let mut error = response(1000);
+        error.metadata.response_code = ResponseCode::ServFail;
+        cache.insert_from_message("ignored.example", &error, now);
+        assert!(!cache.matches(ip, &["ignored.example".into()], now));
+    }
+
+    #[test]
     fn registry_status_parsing() {
         let wide = |s: &str| {
             s.encode_utf16()
@@ -1756,6 +1915,56 @@ mod tests {
         let parsed = Message::from_vec(layout.payload(&resp_frame).unwrap()).unwrap();
         assert_eq!(parsed.metadata.message_type, MessageType::Response);
         assert_eq!(parsed.metadata.id, info.id);
+    }
+
+    #[test]
+    fn proxy_cache_is_isolated_by_socks_port() {
+        let cache = DnsCache::new(16);
+        let key = CacheKey {
+            domain: "example.com".into(),
+            qtype: 1,
+            qclass: 1,
+        };
+        let now = Instant::now();
+        let response = |id| {
+            make_response(
+                id,
+                "example.com.",
+                RecordType::A,
+                vec![],
+                None,
+                ResponseCode::NoError,
+            )
+        };
+        cache.insert_proxy(1080, key.clone(), response(1), now);
+        cache.insert_proxy(1081, key.clone(), response(2), now);
+        cache.insert(RuleAction::Proxy, key.clone(), response(3), now);
+        cache.insert(RuleAction::Direct, key.clone(), response(4), now);
+        assert_eq!(cache.get_proxy(1080, &key, now).unwrap().metadata.id, 1);
+        assert_eq!(cache.get_proxy(1081, &key, now).unwrap().metadata.id, 2);
+        assert!(cache.get_proxy(1082, &key, now).is_none());
+        assert_eq!(
+            cache.get(RuleAction::Proxy, &key, now).unwrap().metadata.id,
+            3
+        );
+        assert_eq!(
+            cache
+                .get(RuleAction::Direct, &key, now)
+                .unwrap()
+                .metadata
+                .id,
+            4
+        );
+        assert!(
+            cache
+                .get_proxy(1080, &key, now + Duration::from_secs(30))
+                .is_none()
+        );
+        assert!(cache.get_proxy(1081, &key, now).is_some());
+        cache.clear();
+        assert!(cache.get_proxy(1081, &key, now).is_none());
+        assert!(cache.get(RuleAction::Proxy, &key, now).is_none());
+        assert!(cache.get(RuleAction::Direct, &key, now).is_none());
     }
 
     #[test]

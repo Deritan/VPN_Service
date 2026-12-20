@@ -1,6 +1,7 @@
 use anyhow::{Context, Result, bail};
 use proxy_common::config::MihomoConfig;
 use proxy_common::logging::{LogCategory, LogLevel};
+use proxy_common::ipc::SocksListenerInfo;
 use serde::Deserialize;
 use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
@@ -257,6 +258,40 @@ fn generate_runtime_yaml(cfg: &MihomoConfig) -> Result<PathBuf> {
     Ok(runtime)
 }
 
+fn is_loopback_listener(entry: &serde_yaml_ng::Value) -> bool {
+    let Some(map) = entry.as_mapping() else { return false; };
+    if !matches!(map.get("listen").and_then(|v| v.as_str()), Some("127.0.0.1" | "localhost")) {
+        return false;
+    }
+    // Reject alternate address/binding fields and YAML merge keys, regardless of spelling.
+    map.keys().all(|key| {
+        let Some(key) = key.as_str() else { return false; };
+        let normalized: String = key.chars().filter(|c| c.is_ascii_alphanumeric()).flat_map(char::to_lowercase).collect();
+        key != "<<" && (key == "listen" || !(normalized.contains("listen") || normalized.contains("bind") || normalized.contains("address") || normalized.contains("interface") || normalized.contains("socket") || normalized.contains("pipe") || matches!(normalized.as_str(), "host" | "addr" | "ip" | "unix")))
+    })
+}
+
+/// Extract the listeners present in a sanitized runtime configuration.
+pub(crate) fn socks_listeners_from_yaml(raw: &str) -> Result<Vec<SocksListenerInfo>> {
+    let yaml: serde_yaml_ng::Value = serde_yaml_ng::from_str(raw)?;
+    let map = yaml.as_mapping().context("Mihomo configuration must be a YAML mapping")?;
+    let mut listeners = Vec::new();
+    if let Some(port) = map.get("socks-port").and_then(|v| v.as_u64()).and_then(|v| u16::try_from(v).ok()).filter(|&v| v != 0) {
+        listeners.push(SocksListenerInfo { name: "Default".into(), port, is_default: true });
+    }
+    if let Some(entries) = map.get("listeners").and_then(|v| v.as_sequence()) {
+        for entry in entries {
+            if !matches!(entry.get("type").and_then(|v| v.as_str()), Some("socks" | "mixed")) || !is_loopback_listener(entry) {
+                continue;
+            }
+            if let (Some(name), Some(port)) = (entry.get("name").and_then(|v| v.as_str()), entry.get("port").and_then(|v| v.as_u64()).and_then(|v| u16::try_from(v).ok()).filter(|&v| v != 0)) {
+                listeners.push(SocksListenerInfo { name: name.into(), port, is_default: false });
+            }
+        }
+    }
+    Ok(listeners)
+}
+
 /// Generate the runtime configuration without reading or writing files.
 pub(crate) fn sanitize_runtime_yaml(raw: &str, cfg: &MihomoConfig, socks_port: u16) -> Result<String> {
     if socks_port == 0 {
@@ -268,10 +303,29 @@ pub(crate) fn sanitize_runtime_yaml(raw: &str, cfg: &MihomoConfig, socks_port: u
         bail!("Mihomo configuration must not be empty");
     }
     let key = |s: &str| serde_yaml_ng::Value::String(s.to_owned());
+    let mut ports = std::collections::HashSet::from([socks_port]);
+    if let Some(port) = cfg.external_controller.rsplit_once(':').and_then(|(_, port)| port.parse::<u16>().ok()) {
+        ports.insert(port);
+    }
+    let mut names = std::collections::HashSet::new();
+    let listeners: Vec<_> = map.get(key("listeners")).and_then(|v| v.as_sequence()).into_iter().flatten().filter_map(|entry| {
+        if !is_loopback_listener(entry) { return None; }
+        let mapping = entry.as_mapping()?;
+        let name = mapping.get(key("name"))?.as_str()?;
+        let kind = mapping.get(key("type"))?.as_str()?;
+        let port = mapping.get(key("port"))?.as_u64().and_then(|v| u16::try_from(v).ok()).filter(|&v| v != 0)?;
+        if name.trim().is_empty() || kind.trim().is_empty() || kind.eq_ignore_ascii_case("tun") || ports.contains(&port) || names.contains(name) { return None; }
+        ports.insert(port);
+        names.insert(name.to_owned());
+        Some(entry.clone())
+    }).collect();
     for name in ["port", "mixed-port", "redir-port", "tproxy-port", "listeners", "external-ui-url", "external-ui-name", "external-controller-unix", "external-controller-pipe", "external-controller-tls"] {
         map.remove(key(name));
     }
     map.insert(key("socks-port"), serde_yaml_ng::Value::Number(socks_port.into()));
+    if !listeners.is_empty() {
+        map.insert(key("listeners"), serde_yaml_ng::Value::Sequence(listeners));
+    }
     let port = if cfg.external_controller.is_empty() {
         None
     } else {
@@ -475,6 +529,37 @@ mod tests {
         assert!(yaml.get("rules").is_some());
         assert_eq!(yaml["tun"]["enable"].as_bool(), Some(false));
         assert_eq!(yaml["allow-lan"].as_bool(), Some(false));
+    }
+
+    #[test]
+    fn sanitizer_preserves_safe_listeners_and_extracts_socks_and_mixed() {
+        let cfg = MihomoConfig { external_controller: "127.0.0.1:9090".into(), controller_secret: "test-secret".into(), ..MihomoConfig::default() };
+        let raw = r#"
+socks-port: 7891
+listeners:
+  - {name: selected, type: socks, port: 1765, proxy: node, listen: 127.0.0.1, udp: true, users: [{username: x, password: y}], custom: keep}
+  - {name: mixed, type: mixed, port: 7892, listen: localhost}
+  - {name: web, type: http, port: 7893, listen: 127.0.0.1, proxy: node}
+  - {name: default-conflict, type: socks, port: 7891, listen: 127.0.0.1}
+  - {name: controller-conflict, type: socks, port: 9090, listen: 127.0.0.1}
+  - {name: duplicate, type: socks, port: 1765, listen: 127.0.0.1}
+  - {name: external, type: socks, port: 7894, listen: 0.0.0.0}
+  - {name: bypass, type: socks, port: 7895, listen: 127.0.0.1, listen_address: 0.0.0.0}
+  - {name: missing, type: socks, port: 7896}
+  - {name: virtual, type: tun, port: 7897, listen: 127.0.0.1}
+"#;
+        let output = sanitize_runtime_yaml(raw, &cfg, 7891).unwrap();
+        let yaml: serde_yaml_ng::Value = serde_yaml_ng::from_str(&output).unwrap();
+        let listeners = yaml["listeners"].as_sequence().unwrap();
+        assert_eq!(listeners.len(), 3);
+        assert_eq!(listeners[0]["users"][0]["username"].as_str(), Some("x"));
+        assert_eq!(listeners[0]["custom"].as_str(), Some("keep"));
+        assert_eq!(listeners[2]["type"].as_str(), Some("http"));
+        assert_eq!(socks_listeners_from_yaml(&output).unwrap(), vec![
+            SocksListenerInfo { name: "Default".into(), port: 7891, is_default: true },
+            SocksListenerInfo { name: "selected".into(), port: 1765, is_default: false },
+            SocksListenerInfo { name: "mixed".into(), port: 7892, is_default: false },
+        ]);
     }
 
     #[test]

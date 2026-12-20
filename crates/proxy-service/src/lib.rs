@@ -31,12 +31,14 @@ pub struct AppState {
     pub process_table: Arc<process_table::ProcessTable>,
     pub auto_doh_warning: std::sync::Mutex<Option<String>>,
     pub dns_correlator: Arc<dns_etw::EtwDnsCorrelator>,
+    pub domain_ip_cache: dns::DomainIpCache,
     pub interceptor: std::sync::OnceLock<Arc<interceptor::InterceptorController>>,
     pub shutdown: Notify,
 }
 
 impl AppState {
     pub fn new(config_path: PathBuf, config: AppConfig) -> Arc<Self> {
+        let domain_ip_cache = dns::DomainIpCache::new(config.dns.cache_max_entries);
         let enabled = AtomicBool::new(config.enabled);
         let logs = RingLogBuffer::new(2000);
         let mihomo = Arc::new(mihomo::MihomoManager::new());
@@ -52,6 +54,7 @@ impl AppState {
             process_table,
             auto_doh_warning: std::sync::Mutex::new(None),
             dns_correlator: Arc::new(dns_etw::EtwDnsCorrelator::new()),
+            domain_ip_cache,
             interceptor: std::sync::OnceLock::new(),
             shutdown: Notify::new(),
         })

@@ -696,6 +696,8 @@ fn set_process_rule(rules: &mut RulesConfig, process: &RunningProcess, selected:
             } else {
                 RuleAction::Direct
             },
+            socks_port: None,
+            domains: Vec::new(),
         },
     );
 }
@@ -863,6 +865,8 @@ mod tests {
                 kind: RuleKind::Folder,
                 pattern: r"C:\Apps".into(),
                 action: RuleAction::Proxy,
+                socks_port: None,
+                domains: Vec::new(),
             }],
         };
         assert_eq!(
@@ -1057,6 +1061,8 @@ impl eframe::App for ProxyUiApp {
                                         kind: RuleKind::ExePath,
                                         pattern: path.to_string_lossy().into_owned(),
                                         action: RuleAction::Proxy,
+                                        socks_port: None,
+                                        domains: Vec::new(),
                                     });
                                 }
                             }
@@ -1066,6 +1072,8 @@ impl eframe::App for ProxyUiApp {
                                         kind: RuleKind::Folder,
                                         pattern: path.to_string_lossy().into_owned(),
                                         action: RuleAction::Proxy,
+                                        socks_port: None,
+                                        domains: Vec::new(),
                                     });
                                 }
                             }

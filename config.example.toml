@@ -27,6 +27,8 @@ inherit_children = true
 # kind = "exe_name" # exe_name | exe_path | folder
 # pattern = "Discord.exe"
 # action = "proxy"  # proxy | direct
+# socks_port = 7891 # optional local Mihomo SOCKS5 listener port
+# domains = ["example.com", "discord"] # domain and subdomains, or substring without a dot
 entries = []
 
 [dns]

@@ -710,7 +710,7 @@ fn classify_packet(
             return PacketDecision::PassThrough;
         }
         if let Some(owner) = state.process_table.lookup_port(proto, local_ip, local_port) {
-            if owner.is_mihomo || owner.action == RuleAction::Direct {
+            if !owner_proxies_ip(&owner, remote_ip, state) {
                 if tcp_fin_or_rst {
                     state.process_table.invalidate_port(proto, local_ip, local_port);
                 }
@@ -723,7 +723,7 @@ fn classify_packet(
             return PacketDecision::PassThrough;
         }
         if let Some(owner) = state.process_table.lookup_port(proto, local_ip, local_port) {
-            if owner.is_mihomo || owner.action == RuleAction::Direct {
+            if !owner_proxies_ip(&owner, remote_ip, state) {
                 return PacketDecision::PassThrough;
             }
         }
@@ -763,7 +763,25 @@ fn ipv6_bypass(src: Ipv6Addr, dst: Ipv6Addr) -> bool {
 }
 
 fn ipv6_should_drop(owner: &PortOwner) -> bool {
-    owner.action == RuleAction::Proxy && !owner.is_mihomo
+    owner.action == RuleAction::Proxy && !owner.is_mihomo && owner.domains.is_empty()
+}
+
+fn owner_proxies_ip(owner: &PortOwner, ip: IpAddr, state: &AppState) -> bool {
+    if owner.is_mihomo || owner.action != RuleAction::Proxy {
+        return false;
+    }
+    if owner.domains.is_empty() {
+        return true;
+    }
+    match ip {
+        IpAddr::V4(ip) => state.domain_ip_cache.matches(ip, &owner.domains, Instant::now()),
+        IpAddr::V6(_) => false,
+    }
+}
+
+fn owner_proxies_domain(owner: &PortOwner, domain: &str) -> bool {
+    !owner.is_mihomo && owner.action == RuleAction::Proxy
+        && (owner.domains.is_empty() || owner.domains.iter().any(|pattern| proxy_common::rules::domain_matches(pattern, domain)))
 }
 
 fn log_ipv6_drop(
@@ -906,7 +924,7 @@ fn run_pending_worker(
                     continue;
                 }
                 match owner.as_ref() {
-                    Some(o) if o.action == RuleAction::Proxy && !o.is_mihomo => {
+                    Some(o) if owner_proxies_ip(o, pkt.remote_ip, &state) => {
                         if SlicedPacket::from_ethernet(&pkt.data).ok().and_then(|p| match p.transport {
                             Some(TransportSlice::Tcp(tcp)) => Some(tcp.syn() && !tcp.ack()),
                             _ => None,
@@ -914,7 +932,7 @@ fn run_pending_worker(
                             log_if_proxy(o, pkt.remote_ip, pkt.remote_port, &state, &log_throttle);
                         }
                         if pkt.on_send {
-                            if let (Some(sender), Some(packet)) = (tcp_sender.load_full(), tcp_inbound(&pkt)) {
+                            if let (Some(sender), Some(packet)) = (tcp_sender.load_full(), tcp_inbound(&pkt, o.socks_port)) {
                                 if sender.try_send(packet).is_err() {
                                     tracing::warn!("TCP proxy queue unavailable; packet dropped");
                                 }
@@ -931,7 +949,7 @@ fn run_pending_worker(
                 continue;
             }
             match owner.as_ref() {
-                Some(o) if o.action == RuleAction::Proxy && !o.is_mihomo => {
+                Some(o) if owner_proxies_ip(o, pkt.remote_ip, &state) => {
                     if pkt.on_send {
                         if let (Some(sender), Some(packet)) = (udp_sender.load_full(), udp_inbound(&pkt, o)) {
                             if sender.try_send(packet).is_err() {
@@ -954,13 +972,16 @@ fn is_dns_service(owner: &PortOwner) -> bool {
         || owner.exe_name.eq_ignore_ascii_case("dnscache")
 }
 
-fn select_dns_owner(owners: impl IntoIterator<Item = PortOwner>) -> Option<(PortOwner, bool)> {
+fn select_dns_owner(owners: impl IntoIterator<Item = PortOwner>, domain: &str) -> Option<(PortOwner, bool)> {
     let mut selected = None;
     let mut direct = false;
     let mut proxy = false;
-    for owner in owners {
+    for mut owner in owners {
         if owner.is_mihomo {
             continue;
+        }
+        if !owner_proxies_domain(&owner, domain) {
+            owner.action = RuleAction::Direct;
         }
         match owner.action {
             RuleAction::Proxy => {
@@ -1009,6 +1030,7 @@ fn resolve_dns_initiator(
                         .process_table
                         .classify_event_pid(event.pid, &config, mihomo_pid)
                 }),
+            &info.domain,
         )
     };
     if let Some((owner, coalesced)) = lookup() {
@@ -1083,6 +1105,11 @@ fn run_dns_worker(
             if let Ok(message) = Message::from_vec(payload) {
                 if message.metadata.message_type == MessageType::Response {
                     if let Some(key) = dns::CacheKey::from_message(&message) {
+                        if state.config.load().rules.entries.iter().any(|rule| {
+                            rule.action == RuleAction::Proxy && rule.domains.iter().any(|pattern| proxy_common::rules::domain_matches(pattern, &key.domain))
+                        }) {
+                            state.domain_ip_cache.insert_from_message(&key.domain, &message, Instant::now());
+                        }
                         cache.insert(RuleAction::Direct, key, message, Instant::now());
                     }
                     let mut data = pkt.data.clone();
@@ -1105,7 +1132,7 @@ fn run_dns_worker(
             continue;
         };
         let (initiator, source, flush_ms) = resolve_dns_initiator(&state, &info, socket_owner);
-        if initiator.action != RuleAction::Proxy {
+        if !owner_proxies_domain(&initiator, &info.domain) {
             state.log(if source == "fallback" { LogLevel::Warn } else { LogLevel::Info }, LogCategory::Dns,
                 Some(initiator.pid), Some(initiator.exe_name.clone()), Some("DIRECT".into()),
                 format!("[{}/{}] [DNS {}] [{}] -> DIRECT (source: {}, flush_ms: {}, cache_hit: false, ips: [])", initiator.exe_name, initiator.pid, info.qtype_name, info.domain, source, flush_ms));
@@ -1113,21 +1140,19 @@ fn run_dns_worker(
             continue;
         }
         cache.set_max_entries(state.config.load().dns.cache_max_entries);
+        let port = initiator.socks_port.or_else(|| state.mihomo.snapshot().socks_port);
         let mut cache_hit = false;
         let response = if info.qtype == RecordType::AAAA || info.qtype == RecordType::HTTPS {
             dns::build_empty_response(&info, ResponseCode::NoError)
         } else if let Some(message) =
-            cache.get(RuleAction::Proxy, &info.cache_key(), Instant::now())
+            port.and_then(|port| cache.get_proxy(port, &info.cache_key(), Instant::now()))
         {
             cache_hit = true;
+            state.domain_ip_cache.insert_from_message(&info.domain, &message, Instant::now());
             dns::build_response_from_cache(&info, &message)
         } else {
             let resolve = || -> anyhow::Result<Vec<u8>> {
-                let port = state
-                    .mihomo
-                    .snapshot()
-                    .socks_port
-                    .ok_or_else(|| anyhow::anyhow!("Mihomo SOCKS unavailable"))?;
+                let port = port.ok_or_else(|| anyhow::anyhow!("Mihomo SOCKS unavailable"))?;
                 let query = dns::build_upstream_query(payload)?;
                 let bytes = dns::resolve_via_socks5_tcp(
                     port,
@@ -1141,8 +1166,9 @@ fn run_dns_worker(
                 {
                     anyhow::bail!("DNS upstream response does not match query");
                 }
-                cache.insert(
-                    RuleAction::Proxy,
+                state.domain_ip_cache.insert_from_message(&info.domain, &message, Instant::now());
+                cache.insert_proxy(
+                    port,
                     info.cache_key(),
                     message.clone(),
                     Instant::now(),
@@ -1175,6 +1201,8 @@ mod dns_attribution_tests {
             pid,
             exe_name: format!("{pid}.exe"),
             action,
+            socks_port: None,
+            domains: Vec::new(),
             is_mihomo: false,
             last_seen: Instant::now(),
         }
@@ -1234,13 +1262,13 @@ mod dns_attribution_tests {
             local_ip: IpAddr::V4(Ipv4Addr::LOCALHOST), remote_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
             remote_port: 2, on_send: true, generation: 0,
         };
-        let inbound = tcp_inbound(&pkt).unwrap();
+        let inbound = tcp_inbound(&pkt, None).unwrap();
         assert_eq!(inbound.meta.adapter_idx, 123);
         assert_eq!(inbound.meta.source_mac, [7, 8, 9, 10, 11, 12]);
         assert_eq!(inbound.meta.destination_mac, [1, 2, 3, 4, 5, 6]);
         assert_eq!(inbound.ipv4_bytes.len(), 20);
         pkt.data[12..14].copy_from_slice(&[0x81, 0x00]);
-        assert!(tcp_inbound(&pkt).is_none());
+        assert!(tcp_inbound(&pkt, None).is_none());
     }
 
     #[test]
@@ -1264,19 +1292,33 @@ mod dns_attribution_tests {
     }
 
     #[test]
+    fn coalescing_uses_effective_domain_action() {
+        let mut unmatched = owner(1, RuleAction::Proxy);
+        unmatched.domains = vec!["other.example".into()];
+        let mut matched = owner(2, RuleAction::Proxy);
+        matched.domains = vec!["example.com".into()];
+        let (selected, coalesced) = select_dns_owner(vec![unmatched.clone(), matched], "www.example.com").unwrap();
+        assert_eq!(selected.pid, 2);
+        assert!(coalesced);
+        let (selected, coalesced) = select_dns_owner(vec![unmatched], "www.example.com").unwrap();
+        assert_eq!(selected.action, RuleAction::Direct);
+        assert!(!coalesced);
+    }
+
+    #[test]
     fn coalescing_selects_proxy_regardless_of_order() {
         for owners in [
             vec![owner(1, RuleAction::Direct), owner(2, RuleAction::Proxy)],
             vec![owner(2, RuleAction::Proxy), owner(1, RuleAction::Direct)],
         ] {
-            let (result, coalesced) = select_dns_owner(owners).unwrap();
+            let (result, coalesced) = select_dns_owner(owners, "example.com").unwrap();
             assert_eq!(result.pid, 2);
             assert!(coalesced);
         }
     }
 }
 
-fn tcp_inbound(pkt: &PendingPacket) -> Option<InboundTcpPacket> {
+fn tcp_inbound(pkt: &PendingPacket, socks_port: Option<u16>) -> Option<InboundTcpPacket> {
     let data = &pkt.data;
     if data.len() < 14 || data[12..14] != [0x08, 0x00] {
         return None;
@@ -1288,12 +1330,13 @@ fn tcp_inbound(pkt: &PendingPacket) -> Option<InboundTcpPacket> {
     Some(InboundTcpPacket {
         ipv4_bytes: data[14..].to_vec(),
         meta: FrameMeta { adapter_idx: pkt.adapter_handle_raw, source_mac, destination_mac },
+        socks_port,
     })
 }
 
 fn udp_inbound(pkt: &PendingPacket, owner: &PortOwner) -> Option<InboundUdpPacket> {
-    let tcp = tcp_inbound(pkt)?;
-    Some(InboundUdpPacket { frame: tcp.ipv4_bytes, meta: tcp.meta, pid: owner.pid, exe_name: owner.exe_name.clone() })
+    let tcp = tcp_inbound(pkt, owner.socks_port)?;
+    Some(InboundUdpPacket { frame: tcp.ipv4_bytes, meta: tcp.meta, pid: owner.pid, exe_name: owner.exe_name.clone(), socks_port: owner.socks_port })
 }
 
 fn reinject_packet(ndis: &SharedNdisapi, pkt: &PendingPacket, data: &[u8], on_send: bool) {

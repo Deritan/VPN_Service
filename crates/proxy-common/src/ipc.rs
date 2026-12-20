@@ -15,6 +15,7 @@ pub enum IpcRequest {
     UpdateRules { entries: Vec<RuleEntry>, inherit_children: bool },
     ListRunningProcesses,
     ListAdapters,
+    ListSocksListeners,
     UpdateAdapters { adapters: Vec<String> },
     RestartMihomo,
     PollLogs { since_seq: u64, limit: usize },
@@ -31,6 +32,14 @@ pub enum IpcResponse {
     Rules(RulesConfig),
     RunningProcesses(Vec<RunningProcess>),
     Adapters(Vec<AdapterInfo>),
+    SocksListeners(Vec<SocksListenerInfo>),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SocksListenerInfo {
+    pub name: String,
+    pub port: u16,
+    pub is_default: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -103,6 +112,15 @@ pub struct ServiceStatus {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn socks_listeners_ipc_roundtrip() {
+        let request = serde_json::to_string(&IpcRequest::ListSocksListeners).unwrap();
+        assert!(matches!(serde_json::from_str::<IpcRequest>(&request).unwrap(), IpcRequest::ListSocksListeners));
+        let listeners = vec![SocksListenerInfo { name: "node".into(), port: 1080, is_default: false }];
+        let encoded = serde_json::to_string(&IpcResponse::SocksListeners(listeners.clone())).unwrap();
+        assert!(matches!(serde_json::from_str::<IpcResponse>(&encoded).unwrap(), IpcResponse::SocksListeners(decoded) if decoded == listeners));
+    }
 
     #[test]
     fn subscription_ipc_roundtrip() {

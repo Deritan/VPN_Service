@@ -31,6 +31,8 @@ pub struct PortOwner {
     pub pid: u32,
     pub exe_name: String,
     pub action: RuleAction,
+    pub socks_port: Option<u16>,
+    pub domains: Vec<String>,
     pub is_mihomo: bool,
     pub last_seen: Instant,
 }
@@ -199,17 +201,21 @@ impl ProcessTable {
                 pid,
                 exe_name,
                 action: RuleAction::Direct,
+                socks_port: None,
+                domains: Vec::new(),
                 is_mihomo: true,
                 last_seen: now,
             };
         }
 
         // 2. Проверяем правила для самого процесса
-        if let Some(action) = match_rules(&meta, config) {
+        if let Some(rule) = match_rules(&meta, config) {
             return PortOwner {
                 pid,
                 exe_name,
-                action,
+                action: rule.action,
+                socks_port: rule.socks_port,
+                domains: rule.domains.clone(),
                 is_mihomo: false,
                 last_seen: now,
             };
@@ -231,11 +237,13 @@ impl ProcessTable {
                     break;
                 }
 
-                if let Some(action) = match_rules(&parent_meta, config) {
+                if let Some(rule) = match_rules(&parent_meta, config) {
                     return PortOwner {
                         pid,
                         exe_name,
-                        action,
+                        action: rule.action,
+                        socks_port: rule.socks_port,
+                        domains: rule.domains.clone(),
                         is_mihomo: false,
                         last_seen: now,
                     };
@@ -254,6 +262,8 @@ impl ProcessTable {
             pid,
             exe_name,
             action: RuleAction::Direct,
+            socks_port: None,
+            domains: Vec::new(),
             is_mihomo: false,
             last_seen: now,
         }
@@ -361,7 +371,7 @@ fn is_descendant_of(
     false
 }
 
-fn match_rules(meta: &ProcMeta, config: &AppConfig) -> Option<RuleAction> {
+fn match_rules<'a>(meta: &ProcMeta, config: &'a AppConfig) -> Option<&'a proxy_common::config::RuleEntry> {
     let full_path_lower = meta
         .exe_path
         .as_ref()
@@ -383,7 +393,7 @@ fn match_rules(meta: &ProcMeta, config: &AppConfig) -> Option<RuleAction> {
             }
         };
         if matched {
-            return Some(entry.action);
+            return Some(entry);
         }
     }
     None
@@ -684,6 +694,8 @@ mod tests {
             kind: RuleKind::ExeName,
             pattern: "discord.exe".into(),
             action: RuleAction::Proxy,
+            socks_port: None,
+            domains: Vec::new(),
         }];
         cfg
     }
@@ -693,6 +705,8 @@ mod tests {
             pid,
             exe_name: String::new(),
             action: RuleAction::Direct,
+            socks_port: None,
+            domains: Vec::new(),
             is_mihomo: false,
             last_seen: Instant::now(),
         }
@@ -766,7 +780,7 @@ mod tests {
             exe_path: Some(PathBuf::from(r"C:\Games\Discord\discord.exe")),
             exe_name: "discord.exe".into(),
         };
-        assert_eq!(match_rules(&meta, &cfg), Some(RuleAction::Proxy));
+        assert_eq!(match_rules(&meta, &cfg).map(|rule| rule.action), Some(RuleAction::Proxy));
     }
 
     #[test]

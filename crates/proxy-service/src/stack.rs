@@ -82,6 +82,7 @@ pub struct EthernetFrame {
 pub struct FlowEntry {
     pub socket: SocketHandle,
     pub meta: FrameMeta,
+    socks_port: Option<u16>,
     last_activity: Instant,
     time_wait_since: Option<Instant>,
 }
@@ -137,12 +138,16 @@ impl TcpStack {
         let ip = flow.destination.ip().octets();
         socket.listen((IpAddress::Ipv4(Ipv4Address::new(ip[0], ip[1], ip[2], ip[3])), flow.destination.port()))?;
         let handle = self.sockets.add(socket);
-        self.flows.insert(flow, FlowEntry { socket: handle, meta, last_activity: now, time_wait_since: None });
+        self.flows.insert(flow, FlowEntry { socket: handle, meta, socks_port: None, last_activity: now, time_wait_since: None });
         Ok(handle)
     }
 
     /// Queue an IPv4 TCP packet, registering a listener for a new SYN.
-    pub fn receive(&mut self, mut packet: Vec<u8>, meta: FrameMeta, now: Instant) -> Result<bool, tcp::ListenError> {
+    pub fn receive(&mut self, packet: Vec<u8>, meta: FrameMeta, now: Instant) -> Result<bool, tcp::ListenError> {
+        self.receive_with_port(packet, meta, now, None)
+    }
+
+    fn receive_with_port(&mut self, mut packet: Vec<u8>, meta: FrameMeta, now: Instant, socks_port: Option<u16>) -> Result<bool, tcp::ListenError> {
         if packet.len() >= 20 && packet[0] >> 4 == 4 && packet[2..4] == [0, 0] {
             let Ok(len) = u16::try_from(packet.len()) else { return Ok(false); };
             packet[2..4].copy_from_slice(&len.to_be_bytes());
@@ -151,6 +156,7 @@ impl TcpStack {
         if !self.flows.contains_key(&flow) {
             if !initial_syn { return Ok(false); }
             self.listen(flow, meta, now)?;
+            self.flows.get_mut(&flow).unwrap().socks_port = socks_port;
         }
         let entry = self.flows.get_mut(&flow).unwrap();
         if entry.meta.adapter_idx != meta.adapter_idx { return Ok(false); }
@@ -281,6 +287,7 @@ pub async fn socks5_connect(
 pub struct InboundTcpPacket {
     pub ipv4_bytes: Vec<u8>,
     pub meta: FrameMeta,
+    pub socks_port: Option<u16>,
 }
 
 struct Bridge {
@@ -322,20 +329,20 @@ impl TcpProxyRuntime {
                     .unwrap_or(Duration::from_millis(50));
                 crossbeam_channel::select! {
                     recv(receiver) -> packet => if let Ok(packet) = packet {
-                        let _ = stack.receive(packet.ipv4_bytes, packet.meta, now());
+                        let _ = stack.receive_with_port(packet.ipv4_bytes, packet.meta, now(), packet.socks_port);
                     },
                     recv(wake_rx) -> _ => {},
                     default(wait) => {},
                 }
                 for packet in receiver.try_iter().take(127) {
-                    let _ = stack.receive(packet.ipv4_bytes, packet.meta, now());
+                    let _ = stack.receive_with_port(packet.ipv4_bytes, packet.meta, now(), packet.socks_port);
                 }
                 for frame in stack.poll(now()) { output(frame); }
                 for (&flow, entry) in &stack.flows {
                     if bridges.contains_key(&flow) { continue; }
                     let (to_proxy, mut outgoing) = tokio::sync::mpsc::channel::<Vec<u8>>(8);
                     let (incoming, from_proxy) = tokio::sync::mpsc::channel::<Vec<u8>>(8);
-                    let port = socks_port();
+                    let port = entry.socks_port.or_else(|| socks_port());
                     let failed = Arc::new(AtomicBool::new(false));
                     let task_failed = Arc::clone(&failed);
                     let wake = wake_tx.clone();
@@ -472,10 +479,10 @@ mod tests {
             stream.write_all(&data).await.unwrap();
         });
         let (frames, received) = crossbeam_channel::unbounded();
-        let mut runtime = TcpProxyRuntime::start(tokio::runtime::Handle::current(), Arc::new(move || Some(port)), Arc::new(move |frame| { let _ = frames.send(frame); })).unwrap();
+        let mut runtime = TcpProxyRuntime::start(tokio::runtime::Handle::current(), Arc::new(|| None), Arc::new(move |frame| { let _ = frames.send(frame); })).unwrap();
         let sender = runtime.sender();
         let meta = FrameMeta { adapter_idx: 7, source_mac: [1; 6], destination_mac: [2; 6] };
-        sender.send(InboundTcpPacket { ipv4_bytes: syn([198, 51, 100, 20]), meta }).unwrap();
+        sender.send(InboundTcpPacket { ipv4_bytes: syn([198, 51, 100, 20]), meta, socks_port: Some(port) }).unwrap();
         let result = tokio::task::spawn_blocking(move || {
             let frame = received.recv_timeout(Duration::from_secs(3)).unwrap();
             assert_eq!(frame.adapter_idx, 7);
@@ -487,11 +494,11 @@ mod tests {
             let mut packet = Vec::new();
             etherparse::PacketBuilder::ipv4([192, 0, 2, 10], [198, 51, 100, 20], 64)
                 .tcp(40000, 80, 124, 4096).ack(ack).write(&mut packet, &[]).unwrap();
-            sender.send(InboundTcpPacket { ipv4_bytes: packet, meta }).unwrap();
+            sender.send(InboundTcpPacket { ipv4_bytes: packet, meta, socks_port: None }).unwrap();
             let mut packet = Vec::new();
             etherparse::PacketBuilder::ipv4([192, 0, 2, 10], [198, 51, 100, 20], 64)
                 .tcp(40000, 80, 124, 4096).ack(ack).psh().write(&mut packet, b"hello").unwrap();
-            sender.send(InboundTcpPacket { ipv4_bytes: packet, meta }).unwrap();
+            sender.send(InboundTcpPacket { ipv4_bytes: packet, meta, socks_port: None }).unwrap();
             let deadline = std::time::Instant::now() + Duration::from_secs(3);
             while let Ok(frame) = received.recv_timeout(deadline.saturating_duration_since(std::time::Instant::now())) {
                 let parsed = etherparse::SlicedPacket::from_ip(&frame.bytes[14..]).unwrap();
@@ -517,6 +524,7 @@ mod tests {
         runtime.sender().send(InboundTcpPacket {
             ipv4_bytes: syn([198, 51, 100, 20]),
             meta: FrameMeta { adapter_idx: 7, source_mac: [1; 6], destination_mac: [2; 6] },
+            socks_port: None,
         }).unwrap();
         let result = tokio::task::spawn_blocking(move || {
             let deadline = std::time::Instant::now() + Duration::from_secs(3);
