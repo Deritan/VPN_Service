@@ -1,0 +1,85 @@
+use anyhow::{Context, Result};
+use proxy_common::config::AppConfig;
+use proxy_service::{AppState, run_core, service};
+use std::path::PathBuf;
+use std::sync::{Arc, OnceLock};
+use tracing_subscriber::EnvFilter;
+use windows::Win32::System::Console::SetConsoleCtrlHandler;
+use windows::core::BOOL;
+
+static CONSOLE_SHUTDOWN_STATE: OnceLock<Arc<AppState>> = OnceLock::new();
+
+unsafe extern "system" fn console_ctrl_handler(_ctrl_type: u32) -> BOOL {
+    if let Some(state) = CONSOLE_SHUTDOWN_STATE.get() {
+        state.shutdown.notify_waiters();
+    }
+    BOOL::from(true)
+}
+
+fn parse_args() -> (bool, PathBuf) {
+    let mut console = false;
+    let mut config_path = PathBuf::from("config.toml");
+
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--console" | "-c" => console = true,
+            "--config" => {
+                if let Some(p) = args.next() {
+                    config_path = PathBuf::from(p);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    (console, config_path)
+}
+
+fn load_or_default_config(path: &PathBuf) -> Result<AppConfig> {
+    if path.exists() {
+        AppConfig::load(path).with_context(|| format!("Не удалось загрузить {}", path.display()))
+    } else {
+        tracing::warn!(
+            "Файл {} не найден, используются настройки по умолчанию",
+            path.display()
+        );
+        Ok(AppConfig::default())
+    }
+}
+
+fn main() -> Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
+        )
+        .init();
+
+    let (console, config_path) = parse_args();
+
+    if console {
+        let config = load_or_default_config(&config_path)?;
+        let state = AppState::new(config_path, config);
+        let _ = CONSOLE_SHUTDOWN_STATE.set(Arc::clone(&state));
+        unsafe {
+            let _ = SetConsoleCtrlHandler(Some(console_ctrl_handler), true);
+        }
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()?;
+
+        rt.block_on(async move {
+            let shutdown_state = state.clone();
+            tokio::spawn(async move {
+                if tokio::signal::ctrl_c().await.is_ok() {
+                    shutdown_state.shutdown.notify_waiters();
+                }
+            });
+            run_core(state).await
+        })?;
+        Ok(())
+    } else {
+        service::run_windows_service(config_path)
+    }
+}

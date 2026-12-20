@@ -1,0 +1,631 @@
+use anyhow::{Context, Result};
+use crossbeam_channel::{Receiver, Sender, bounded};
+use dashmap::DashMap;
+use etherparse::{NetSlice, SlicedPacket, TransportSlice};
+use ndisapi::{
+    DirectionFlags, EthMRequest, EthMRequestMut, FilterFlags, IntermediateBuffer,
+    Ndisapi, NetworkAdapterInfo,
+};
+use proxy_common::config::RuleAction;
+use proxy_common::logging::{LogCategory, LogLevel};
+use std::collections::HashSet;
+use std::net::Ipv4Addr;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
+use windows::Win32::NetworkManagement::IpHelper::{
+    GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_DNS_SERVER, GAA_FLAG_SKIP_MULTICAST, GetAdaptersAddresses,
+    IP_ADAPTER_ADDRESSES_LH,
+};
+use windows::Win32::NetworkManagement::Ndis::IfOperStatusUp;
+use windows::Win32::Networking::WinSock::AF_INET;
+use windows::Win32::System::Threading::{
+    CreateEventW, ResetEvent, SetEvent, WaitForMultipleObjects,
+};
+
+use crate::AppState;
+use crate::process_table::{PortOwner, Proto, is_bypass_ipv4};
+
+const BATCH_SIZE: usize = 128;
+const IF_TYPE_SOFTWARE_LOOPBACK: u32 = 24;
+
+struct SharedNdisapi(Ndisapi);
+unsafe impl Send for SharedNdisapi {}
+unsafe impl Sync for SharedNdisapi {}
+
+impl std::ops::Deref for SharedNdisapi {
+    type Target = Ndisapi;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+#[derive(Clone)]
+struct PendingPacket {
+    adapter_handle_raw: usize,
+    data: Vec<u8>,
+    proto: Proto,
+    local_port: u16,
+    remote_ip: Ipv4Addr,
+    remote_port: u16,
+    on_send: bool,
+}
+
+pub struct InterceptorController {
+    enabled: AtomicBool,
+    stop_event: usize,
+    mode_event: usize,
+    threads: std::sync::Mutex<Vec<JoinHandle<()>>>,
+}
+
+impl InterceptorController {
+    pub fn start(state: Arc<AppState>) -> Result<Arc<Self>> {
+        let stop_ev = unsafe { CreateEventW(None, true, false, None)? };
+        let mode_ev = unsafe { CreateEventW(None, false, false, None)? };
+
+        let ctrl = Arc::new(Self {
+            enabled: AtomicBool::new(state.enabled.load(Ordering::Relaxed)),
+            stop_event: stop_ev.0 as usize,
+            mode_event: mode_ev.0 as usize,
+            threads: std::sync::Mutex::new(Vec::new()),
+        });
+
+        let ndis = Arc::new(SharedNdisapi(
+            Ndisapi::new("NDISRD")
+                .context("Не удалось открыть драйвер NDISRD (ndisrd.sys не установлен или не запущен)")?,
+        ));
+
+        let (pending_tx, pending_rx) = bounded::<PendingPacket>(2048);
+        let log_throttle = Arc::new(DashMap::<(u32, Ipv4Addr, u16), Instant>::new());
+
+        let worker_state = Arc::clone(&state);
+        let worker_ndis = Arc::clone(&ndis);
+        let worker_throttle = Arc::clone(&log_throttle);
+        let worker_handle = std::thread::Builder::new()
+            .name("port-resolver".into())
+            .spawn(move || {
+                run_pending_worker(worker_state, worker_ndis, pending_rx, worker_throttle);
+            })?;
+
+        let main_state = Arc::clone(&state);
+        let main_ctrl = Arc::clone(&ctrl);
+        let main_ndis = Arc::clone(&ndis);
+        let main_throttle = Arc::clone(&log_throttle);
+        let main_handle = std::thread::Builder::new()
+            .name("ndisapi-loop".into())
+            .spawn(move || {
+                if let Err(e) =
+                    run_ndisapi_loop(main_state.clone(), main_ctrl, main_ndis, pending_tx, main_throttle)
+                {
+                    main_state.log(
+                        LogLevel::Error,
+                        LogCategory::Interceptor,
+                        None,
+                        None,
+                        None,
+                        format!("Ошибка потока перехвата NDISAPI: {e:#}"),
+                    );
+                }
+            })?;
+
+        if let Ok(mut g) = ctrl.threads.lock() {
+            g.push(main_handle);
+            g.push(worker_handle);
+        }
+
+        Ok(ctrl)
+    }
+
+    pub fn set_enabled(&self, enabled: bool) {
+        self.enabled.store(enabled, Ordering::Relaxed);
+        unsafe {
+            let _ = SetEvent(HANDLE(self.mode_event as _));
+        }
+    }
+
+    pub fn stop(&self) {
+        unsafe {
+            let _ = SetEvent(HANDLE(self.stop_event as _));
+        }
+        if let Ok(mut g) = self.threads.lock() {
+            for h in g.drain(..) {
+                let _ = h.join();
+            }
+        }
+    }
+}
+
+impl Drop for InterceptorController {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = SetEvent(HANDLE(self.stop_event as _));
+            if self.stop_event != 0 {
+                let _ = CloseHandle(HANDLE(self.stop_event as _));
+            }
+            if self.mode_event != 0 {
+                let _ = CloseHandle(HANDLE(self.mode_event as _));
+            }
+        }
+    }
+}
+
+struct ManagedAdapter {
+    info: NetworkAdapterInfo,
+    packet_event: HANDLE,
+}
+
+struct AdaptersGuard {
+    ndis: Arc<SharedNdisapi>,
+    adapters: Vec<ManagedAdapter>,
+    active_mode: bool,
+}
+
+impl AdaptersGuard {
+    fn set_tunnel_mode(&mut self, enable: bool, state: &AppState) {
+        if enable == self.active_mode {
+            return;
+        }
+        let flags = if enable {
+            FilterFlags::MSTCP_FLAG_SENT_RECEIVE_TUNNEL
+        } else {
+            FilterFlags::empty()
+        };
+
+        for ad in &self.adapters {
+            if let Err(e) = self.ndis.set_adapter_mode(ad.info.get_handle(), flags) {
+                state.log(
+                    LogLevel::Warn,
+                    LogCategory::Interceptor,
+                    None,
+                    None,
+                    None,
+                    format!("Не удалось сменить режим адаптера {}: {e:#}", ad.info.get_name()),
+                );
+            }
+            if !enable {
+                let _ = self.ndis.flush_adapter_packet_queue(ad.info.get_handle());
+            }
+        }
+        self.active_mode = enable;
+        state.log(
+            LogLevel::Info,
+            LogCategory::Interceptor,
+            None,
+            None,
+            None,
+            if enable {
+                format!(
+                    "Адаптеры ({}) переведены в TUNNEL-режим",
+                    self.adapters.len()
+                )
+            } else {
+                "Адаптеры переведены в режим Pass-Through (mode = 0)".into()
+            },
+        );
+    }
+}
+
+impl Drop for AdaptersGuard {
+    fn drop(&mut self) {
+        for ad in &self.adapters {
+            let _ = self
+                .ndis
+                .set_adapter_mode(ad.info.get_handle(), FilterFlags::empty());
+            let _ = self.ndis.flush_adapter_packet_queue(ad.info.get_handle());
+            let _ = self
+                .ndis
+                .set_packet_event(ad.info.get_handle(), unsafe { std::mem::zeroed() });
+            if !ad.packet_event.is_invalid() {
+                unsafe {
+                    let _ = CloseHandle(ad.packet_event);
+                }
+            }
+        }
+    }
+}
+
+fn select_active_adapters(ndis: &Arc<SharedNdisapi>, state: &AppState) -> Result<Vec<ManagedAdapter>> {
+    let active_guids = get_active_ipv4_adapter_names();
+    let all = ndis
+        .get_tcpip_bound_adapters_info()
+        .context("get_tcpip_bound_adapters_info failed")?;
+
+    let mut selected = Vec::new();
+    for info in all {
+        let name = info.get_name();
+        let name_lower = name.to_lowercase();
+        if info.get_medium() != 0 {
+            continue;
+        }
+        if name_lower.contains("wan") || name_lower.contains("miniport") || name_lower.contains("loopback") {
+            continue;
+        }
+        if info.get_hw_address().iter().all(|&b| b == 0) {
+            continue;
+        }
+
+        // Проверяем совпадение GUID с активными IPv4-интерфейсами (если список не пуст)
+        if !active_guids.is_empty()
+            && !active_guids
+                .iter()
+                .any(|g| name_lower.contains(&g.to_lowercase()))
+        {
+            continue;
+        }
+
+        let ev = unsafe { CreateEventW(None, false, false, None)? };
+        let ndis_ev = unsafe { std::mem::transmute_copy(&ev) };
+        if let Err(e) = ndis.set_packet_event(info.get_handle(), ndis_ev) {
+            unsafe {
+                let _ = CloseHandle(ev);
+            }
+            state.log(
+                LogLevel::Warn,
+                LogCategory::Interceptor,
+                None,
+                None,
+                None,
+                format!("Пропуск адаптера {name}: set_packet_event error: {e:#}"),
+            );
+            continue;
+        }
+
+        state.log(
+            LogLevel::Info,
+            LogCategory::Interceptor,
+            None,
+            None,
+            None,
+            format!("Подключён адаптер для перехвата: {name}"),
+        );
+        selected.push(ManagedAdapter {
+            info,
+            packet_event: ev,
+        });
+    }
+
+    Ok(selected)
+}
+
+fn get_active_ipv4_adapter_names() -> HashSet<String> {
+    let mut result = HashSet::new();
+    let mut size: u32 = 16 * 1024;
+    let mut buf = vec![0u8; size as usize];
+    let flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER;
+
+    let ret = unsafe {
+        GetAdaptersAddresses(
+            AF_INET.0 as u32,
+            flags,
+            None,
+            Some(buf.as_mut_ptr() as *mut IP_ADAPTER_ADDRESSES_LH),
+            &mut size,
+        )
+    };
+    if ret != 0 {
+        return result;
+    }
+
+    let mut cur = buf.as_ptr() as *const IP_ADAPTER_ADDRESSES_LH;
+    while !cur.is_null() {
+        let adapter = unsafe { &*cur };
+        if adapter.OperStatus == IfOperStatusUp
+            && adapter.IfType != IF_TYPE_SOFTWARE_LOOPBACK
+            && !adapter.FirstUnicastAddress.is_null()
+            && let Ok(name) = unsafe { adapter.AdapterName.to_string() }
+        {
+            result.insert(name);
+        }
+        cur = adapter.Next;
+    }
+    result
+}
+
+fn run_ndisapi_loop(
+    state: Arc<AppState>,
+    ctrl: Arc<InterceptorController>,
+    ndis: Arc<SharedNdisapi>,
+    pending_tx: Sender<PendingPacket>,
+    log_throttle: Arc<DashMap<(u32, Ipv4Addr, u16), Instant>>,
+) -> Result<()> {
+    let adapters = select_active_adapters(&ndis, &state)?;
+    let mut guard = AdaptersGuard {
+        ndis: Arc::clone(&ndis),
+        adapters,
+        active_mode: false,
+    };
+
+    let initial_enabled = ctrl.enabled.load(Ordering::Relaxed);
+    guard.set_tunnel_mode(initial_enabled, &state);
+
+    let stop_handle = HANDLE(ctrl.stop_event as _);
+    let mode_handle = HANDLE(ctrl.mode_event as _);
+
+    let mut buffers: Vec<IntermediateBuffer> = (0..BATCH_SIZE)
+        .map(|_| IntermediateBuffer::new())
+        .collect();
+    let mut last_cleanup = Instant::now();
+
+    loop {
+        if last_cleanup.elapsed() >= Duration::from_secs(10) {
+            state
+                .process_table
+                .cleanup_stale(Duration::from_secs(120), Duration::from_secs(60));
+            log_throttle.retain(|_, ts| ts.elapsed() < Duration::from_secs(10));
+            last_cleanup = Instant::now();
+        }
+
+        let enabled_now = ctrl.enabled.load(Ordering::Relaxed);
+        guard.set_tunnel_mode(enabled_now, &state);
+
+        let mut wait_handles = vec![stop_handle, mode_handle];
+        if enabled_now {
+            for ad in &guard.adapters {
+                wait_handles.push(ad.packet_event);
+            }
+        }
+
+        let wait_res = unsafe { WaitForMultipleObjects(&wait_handles, false, 1000) };
+        if wait_res == WAIT_OBJECT_0 {
+            // stop_event
+            break;
+        }
+        if wait_res.0 == WAIT_OBJECT_0.0 + 1 {
+            // mode_event
+            unsafe {
+                let _ = ResetEvent(mode_handle);
+            }
+            continue;
+        }
+        if !enabled_now {
+            continue;
+        }
+
+        // Читаем пачками с каждого адаптера
+        for ad in &guard.adapters {
+            let ad_handle = ad.info.get_handle();
+            loop {
+                let mut read_req = EthMRequestMut::<BATCH_SIZE>::new(ad_handle);
+                for buf in buffers.iter_mut() {
+                    let _ = read_req.push(buf);
+                }
+
+                let read_count = match ndis.read_packets(&mut read_req) {
+                    Ok(n) => n,
+                    Err(_) => break,
+                };
+                if read_count == 0 {
+                    break;
+                }
+
+                let mut send_adapter_idx = Vec::with_capacity(read_count);
+                let mut send_mstcp_idx = Vec::with_capacity(read_count);
+
+                for (i, buf) in buffers.iter().take(read_count).enumerate() {
+                    let on_send = buf
+                        .get_device_flags()
+                        .contains(DirectionFlags::PACKET_FLAG_ON_SEND);
+
+                    match classify_packet(
+                        buf,
+                        on_send,
+                        &state,
+                        &pending_tx,
+                        ad_handle.0 as usize,
+                        &log_throttle,
+                    ) {
+                        PacketDecision::PassThrough => {
+                            if on_send {
+                                send_adapter_idx.push(i);
+                            } else {
+                                send_mstcp_idx.push(i);
+                            }
+                        }
+                        PacketDecision::Deferred => {
+                            // Пакет ушёл в pending_tx на воркер, не пересылаем его прямо сейчас
+                        }
+                    }
+                }
+
+                if !send_adapter_idx.is_empty() {
+                    let mut req = EthMRequest::<BATCH_SIZE>::new(ad_handle);
+                    for &idx in &send_adapter_idx {
+                        let _ = req.push(&buffers[idx]);
+                    }
+                    let _ = ndis.send_packets_to_adapter(&req);
+                }
+
+                if !send_mstcp_idx.is_empty() {
+                    let mut req = EthMRequest::<BATCH_SIZE>::new(ad_handle);
+                    for &idx in &send_mstcp_idx {
+                        let _ = req.push(&buffers[idx]);
+                    }
+                    let _ = ndis.send_packets_to_mstcp(&req);
+                }
+
+                if read_count < BATCH_SIZE {
+                    break;
+                }
+            }
+        }
+    }
+
+    guard.set_tunnel_mode(false, &state);
+    Ok(())
+}
+
+enum PacketDecision {
+    PassThrough,
+    Deferred,
+}
+
+fn classify_packet(
+    buf: &IntermediateBuffer,
+    on_send: bool,
+    state: &AppState,
+    pending_tx: &Sender<PendingPacket>,
+    adapter_handle_raw: usize,
+    log_throttle: &DashMap<(u32, Ipv4Addr, u16), Instant>,
+) -> PacketDecision {
+    let Ok(parsed) = SlicedPacket::from_ethernet(buf.get_data()) else {
+        return PacketDecision::PassThrough;
+    };
+
+    let Some(NetSlice::Ipv4(ipv4)) = parsed.net else {
+        return PacketDecision::PassThrough;
+    };
+
+    let src_ip = ipv4.header().source_addr();
+    let dst_ip = ipv4.header().destination_addr();
+    if is_bypass_ipv4(src_ip) || is_bypass_ipv4(dst_ip) {
+        return PacketDecision::PassThrough;
+    }
+
+    let (proto, src_port, dst_port, tcp_fin_or_rst) = match parsed.transport {
+        Some(TransportSlice::Tcp(tcp)) => (
+            Proto::Tcp,
+            tcp.source_port(),
+            tcp.destination_port(),
+            tcp.fin() || tcp.rst(),
+        ),
+        Some(TransportSlice::Udp(udp)) => {
+            (Proto::Udp, udp.source_port(), udp.destination_port(), false)
+        }
+        _ => return PacketDecision::PassThrough,
+    };
+
+    let (local_port, remote_ip, remote_port) = if on_send {
+        (src_port, dst_ip, dst_port)
+    } else {
+        (dst_port, src_ip, src_port)
+    };
+
+    if let Some(owner) = state.process_table.lookup_port(proto, local_port) {
+        if tcp_fin_or_rst {
+            state.process_table.invalidate_port(proto, local_port);
+        }
+        log_if_proxy(&owner, proto, remote_ip, remote_port, state, log_throttle);
+        return PacketDecision::PassThrough;
+    }
+
+    if tcp_fin_or_rst {
+        return PacketDecision::PassThrough;
+    }
+
+    let pending = PendingPacket {
+        adapter_handle_raw,
+        data: buf.get_data().to_vec(),
+        proto,
+        local_port,
+        remote_ip,
+        remote_port,
+        on_send,
+    };
+
+    if pending_tx.try_send(pending).is_err() {
+        // Если очередь переполнена — не роняем пакет
+        return PacketDecision::PassThrough;
+    }
+
+    PacketDecision::Deferred
+}
+
+fn log_if_proxy(
+    owner: &PortOwner,
+    proto: Proto,
+    remote_ip: Ipv4Addr,
+    remote_port: u16,
+    state: &AppState,
+    log_throttle: &DashMap<(u32, Ipv4Addr, u16), Instant>,
+) {
+    if owner.action != RuleAction::Proxy || owner.is_mihomo {
+        return;
+    }
+
+    let key = (owner.pid, remote_ip, remote_port);
+    let should_log = match log_throttle.get(&key) {
+        Some(ts) => ts.elapsed() >= Duration::from_secs(2),
+        None => true,
+    };
+    if should_log {
+        log_throttle.insert(key, Instant::now());
+        state.log(
+            LogLevel::Info,
+            LogCategory::Interceptor,
+            Some(owner.pid),
+            Some(owner.exe_name.clone()),
+            Some("PROXY (observe/passthrough)".into()),
+            format!(
+                "{:?} {} ({}) -> {remote_ip}:{remote_port}",
+                proto, owner.exe_name, owner.pid
+            ),
+        );
+    }
+}
+
+fn run_pending_worker(
+    state: Arc<AppState>,
+    ndis: Arc<SharedNdisapi>,
+    pending_rx: Receiver<PendingPacket>,
+    log_throttle: Arc<DashMap<(u32, Ipv4Addr, u16), Instant>>,
+) {
+    while let Ok(first) = pending_rx.recv() {
+        let mut batch = vec![first];
+        while batch.len() < 64 {
+            match pending_rx.try_recv() {
+                Ok(p) => batch.push(p),
+                Err(_) => break,
+            }
+        }
+
+        let cfg = state.config.load();
+        let mihomo_pid = state.mihomo.snapshot().pid;
+
+        for pkt in batch {
+            let owner = if let Some(found) = state.process_table.lookup_port(pkt.proto, pkt.local_port)
+            {
+                Some(found)
+            } else {
+                state.process_table.refresh_and_resolve(
+                    pkt.proto,
+                    pkt.local_port,
+                    &cfg,
+                    mihomo_pid,
+                )
+            };
+
+            if let Some(o) = &owner {
+                log_if_proxy(
+                    o,
+                    pkt.proto,
+                    pkt.remote_ip,
+                    pkt.remote_port,
+                    &state,
+                    &log_throttle,
+                );
+            }
+
+            let ad_handle = unsafe { std::mem::transmute(pkt.adapter_handle_raw) };
+            let mut ibuf = IntermediateBuffer::new();
+            ibuf.device_flags = if pkt.on_send {
+                DirectionFlags::PACKET_FLAG_ON_SEND
+            } else {
+                DirectionFlags::PACKET_FLAG_ON_RECEIVE
+            };
+            ibuf.set_length(pkt.data.len() as u32);
+            let dst = ibuf.get_data_mut();
+            let copy_len = dst.len().min(pkt.data.len());
+            dst[..copy_len].copy_from_slice(&pkt.data[..copy_len]);
+            ibuf.set_length(copy_len as u32);
+            let mut req = EthMRequest::<1>::new(ad_handle);
+            let _ = req.push(&ibuf);
+            if pkt.on_send {
+                let _ = ndis.send_packets_to_adapter(&req);
+            } else {
+                let _ = ndis.send_packets_to_mstcp(&req);
+            }
+        }
+    }
+}

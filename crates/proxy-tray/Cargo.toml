@@ -1,0 +1,19 @@
+[package]
+name = "proxy-tray"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+proxy-common = { path = "../proxy-common" }
+anyhow.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+windows = { workspace = true, features = ["Win32_UI_WindowsAndMessaging"] }
+tray-icon.workspace = true
+muda.workspace = true
+eframe.workspace = true
+rfd.workspace = true

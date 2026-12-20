@@ -1,0 +1,70 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/proxy-common",
+    "crates/proxy-service",
+    "crates/proxy-tray",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.91"
+
+[workspace.dependencies]
+# Логирование и ошибки
+anyhow = "1.0.105"
+thiserror = "2.0.21"
+tracing = "0.1.45"
+tracing-subscriber = { version = "0.3.24", features = ["env-filter", "fmt"] }
+
+# Сериализация и конфиги
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+serde_yaml_ng = "0.10.0"
+toml = "1.2.3"
+
+# Асинхронность, каналы, lock-free структуры
+tokio = { version = "1.54.2", features = ["full"] }
+crossbeam-channel = "0.5.17"
+dashmap = "6.2.1"
+arc-swap = "1.9.5"
+
+# Windows API и сервисы
+windows = { version = "0.101.0", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_System_JobObjects",
+    "Win32_System_Pipes",
+    "Win32_System_Threading",
+    "Win32_System_Console",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_Diagnostics_Etw",
+    "Win32_System_Registry",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_NetworkManagement_Ndis",
+    "Win32_Networking_WinSock",
+] }
+windows-service = "0.8.1"
+
+# Сеть, пакеты, стек, DNS, SOCKS5, ETW (используются в MVP-2..4)
+ndisapi = "0.7.0"
+etherparse = "0.21.1"
+smoltcp = { version = "0.14.0", default-features = false, features = [
+    "std",
+    "medium-ip",
+    "proto-ipv4",
+    "socket-tcp",
+] }
+hickory-proto = "0.26.4"
+fast-socks5 = "1.0.0"
+ferrisetw = "1.2.0"
+
+# UI / Трей
+tray-icon = "0.28.0"
+muda = "0.22.3"
+eframe = "0.38.1"
+rfd = "0.18.0"

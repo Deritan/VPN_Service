@@ -1,0 +1,27 @@
+# Конфигурация прозрачного per-process прокси-маршрутизатора
+
+enabled = true
+pipe_name = '\\.\pipe\VpnServiceControl'
+
+[mihomo]
+exe_path = "C:\\Program Files\\Mihomo\\mihomo.exe"
+config_path = "C:\\Program Files\\Mihomo\\config.yaml"
+working_dir = "C:\\Program Files\\Mihomo"
+auto_restart = true
+restart_backoff_ms = 1000
+max_restart_backoff_ms = 30000
+
+[rules]
+inherit_children = true
+# Примеры правил:
+# [[rules.entries]]
+# kind = "exe_name" # exe_name | exe_path | folder
+# pattern = "chrome.exe"
+# action = "proxy"  # proxy | direct
+entries = []
+
+[dns]
+# Вышестоящий DNS для PROXY-процессов: DNS-over-TCP через SOCKS5 mihomo (2-байтовый length prefix)
+proxy_upstream = "1.1.1.1:53"
+# Максимум записей в каждом из изолированных RAM-кэшей (PROXY и DIRECT)
+cache_max_entries = 2048

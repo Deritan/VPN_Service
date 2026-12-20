@@ -1,0 +1,25 @@
+[package]
+name = "proxy-service"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+proxy-common = { path = "../proxy-common" }
+anyhow.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+serde_yaml_ng.workspace = true
+tokio.workspace = true
+arc-swap.workspace = true
+crossbeam-channel.workspace = true
+dashmap.workspace = true
+ndisapi.workspace = true
+etherparse.workspace = true
+hickory-proto.workspace = true
+ferrisetw.workspace = true
+windows.workspace = true
+windows-service.workspace = true
