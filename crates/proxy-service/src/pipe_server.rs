@@ -3,6 +3,7 @@ use proxy_common::config::{AppConfig, RulesConfig};
 use std::io::Write;
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle};
+use std::os::windows::fs::MetadataExt;
 use std::path::Path;
 use std::sync::atomic::AtomicU64;
 use windows::Win32::Storage::FileSystem::{CreateFileW, SetFileInformationByHandle, FileRenameInfo, FILE_RENAME_INFO, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_NONE};
@@ -136,8 +137,19 @@ mod tests {
         let state = AppState::new(path.clone(), original.clone());
         assert!(matches!(process_request(IpcRequest::SetEnabled { enabled: false }, &state), IpcResponse::Ok));
         let entries = vec![RuleEntry { kind: RuleKind::ExeName, pattern: "test.exe".into(), action: RuleAction::Proxy }];
-        assert!(matches!(process_request(IpcRequest::UpdateRules { entries: entries.clone(), inherit_children: false }, &state), IpcResponse::Error(_)));
-        let mut changed = AppConfig::load(&path).unwrap();
+        assert!(matches!(process_request(IpcRequest::UpdateRules { entries: entries.clone(), inherit_children: false }, &state), IpcResponse::Ok));
+        let live = state.config.load_full();
+        let persisted = AppConfig::load(&path).unwrap();
+        for config in [&*live, &persisted] {
+            assert_eq!(config.rules.entries, entries);
+            assert!(!config.rules.inherit_children);
+            assert_eq!(config.mihomo.exe_path, original.mihomo.exe_path);
+            assert_eq!(config.mihomo.config_path, original.mihomo.config_path);
+            assert_eq!(config.pipe_name, original.pipe_name);
+            assert!(!config.enabled);
+            assert_eq!(config.dns.proxy_upstream, original.dns.proxy_upstream);
+        }
+        let mut changed = persisted;
         changed.rules.entries = entries;
         changed.enabled = true;
         changed.mihomo.exe_path = "C:\\untrusted.exe".into();
@@ -151,44 +163,71 @@ mod tests {
     }
 
     #[test]
-    fn missing_destination_does_not_change_live_rules() {
+    fn rejects_directory_junction() {
+        let dir = std::env::temp_dir().join(format!("vpn-reparse-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("target");
+        let link = dir.join("config.toml");
+        std::fs::create_dir(&target).unwrap();
+        let status = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&link)
+            .arg(&target)
+            .output().unwrap();
+        assert!(status.status.success(), "{}", String::from_utf8_lossy(&status.stderr));
+        assert!(reject_reparse_point(&link).is_err());
+        let state = AppState::new(link.clone(), AppConfig::default());
+        let response = process_request(IpcRequest::UpdateRules { entries: vec![RuleEntry { kind: RuleKind::ExeName, pattern: "test.exe".into(), action: RuleAction::Proxy }], inherit_children: false }, &state);
+        assert!(matches!(response, IpcResponse::Error(_)));
+        assert!(state.config.load().rules.entries.is_empty());
+        std::fs::remove_dir(&link).unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn missing_destination_is_created() {
         let path = std::env::temp_dir().join(format!("vpn-missing-{}-config.toml", std::process::id()));
         let _ = std::fs::remove_file(&path);
         let state = AppState::new(path.clone(), AppConfig::default());
         let response = process_request(IpcRequest::UpdateRules { entries: vec![RuleEntry { kind: RuleKind::ExeName, pattern: "test.exe".into(), action: RuleAction::Proxy }], inherit_children: false }, &state);
-        assert!(matches!(response, IpcResponse::Error(_)));
-        assert!(state.config.load().rules.entries.is_empty());
-        assert!(!path.exists());
+        assert!(matches!(response, IpcResponse::Ok));
+        assert_eq!(state.config.load().rules.entries.len(), 1);
+        assert_eq!(AppConfig::load(&path).unwrap().rules.entries.len(), 1);
+        std::fs::remove_file(path).unwrap();
     }
 }
 
-fn ensure_trusted_config_directory(_path: &Path) -> Result<()> {
-    anyhow::bail!("config directory and ancestor security verification is not implemented; refusing IPC persistence")
+fn reject_reparse_point(path: &Path) -> Result<()> {
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.file_type().is_symlink() || metadata.file_attributes() & 0x0400 != 0 => {
+            anyhow::bail!("refusing reparse point: {}", path.display())
+        }
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e).with_context(|| format!("checking {}", path.display())),
+    }
 }
 
 fn persist_config(path: &Path, config: &AppConfig) -> Result<()> {
-    ensure_trusted_config_directory(path)?;
+    reject_reparse_point(path)?;
     config.validate()?;
     let content = toml::to_string_pretty(config)?;
     let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
-    let sddl: Vec<u16> = "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GR;;;AU)\0".encode_utf16().collect();
-    let mut sd = PSECURITY_DESCRIPTOR::default();
-    unsafe { ConvertStringSecurityDescriptorToSecurityDescriptorW(PCWSTR(sddl.as_ptr()), SDDL_REVISION_1, &mut sd, None)?; }
-    let _guard = SecurityDescriptorGuard(sd);
-    let sa = SECURITY_ATTRIBUTES { nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32, lpSecurityDescriptor: sd.0, bInheritHandle: false.into() };
     static NEXT: AtomicU64 = AtomicU64::new(0);
     for _ in 0..128 {
         let temp = parent.join(format!(".vpn-service-{}-{}.tmp", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
         let wide: Vec<u16> = temp.as_os_str().encode_wide().chain(Some(0)).collect();
-        let handle = match unsafe { CreateFileW(PCWSTR(wide.as_ptr()), GENERIC_WRITE.0 | DELETE.0, FILE_SHARE_NONE, Some(&sa), CREATE_NEW, FILE_ATTRIBUTE_NORMAL, None) } {
+        let handle = match unsafe { CreateFileW(PCWSTR(wide.as_ptr()), GENERIC_WRITE.0 | DELETE.0, FILE_SHARE_NONE, None, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, None) } {
             Ok(handle) => handle,
             Err(e) if e.code().0 as u32 == 0x80070050 => continue,
             Err(e) => return Err(e.into()),
         };
         let result = (|| -> Result<()> {
             let mut file = unsafe { std::fs::File::from_raw_handle(handle.0) };
+            reject_reparse_point(&temp)?;
             file.write_all(content.as_bytes())?;
             file.sync_all()?;
+            reject_reparse_point(path)?;
             let target = std::path::absolute(path)?;
             let target: Vec<u16> = target.as_os_str().encode_wide().collect();
             let offset = std::mem::offset_of!(FILE_RENAME_INFO, FileName);
@@ -203,6 +242,9 @@ fn persist_config(path: &Path, config: &AppConfig) -> Result<()> {
             }
             Ok(())
         })();
+        if result.is_err() {
+            let _ = std::fs::remove_file(&temp);
+        }
         return result;
     }
     anyhow::bail!("unable to create unique temporary config file")
@@ -246,7 +288,6 @@ fn process_request(req: IpcRequest, state: &AppState) -> IpcResponse {
                 return IpcResponse::Error("Rule patterns must not be empty or contain NUL".into());
             }
             config.rules = RulesConfig { entries, inherit_children };
-            config.enabled = state.enabled.load(Ordering::Relaxed);
             match persist_config(&state.config_path, &config) {
                 Ok(()) => { state.config.store(Arc::new(config)); state.process_table.invalidate_rules_cache(); IpcResponse::Ok }
                 Err(e) => IpcResponse::Error(format!("Ошибка сохранения конфига: {e:#}")),
