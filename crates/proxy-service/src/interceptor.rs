@@ -9,7 +9,7 @@ use ndisapi::{
 use proxy_common::config::RuleAction;
 use proxy_common::logging::{LogCategory, LogLevel};
 use std::collections::HashSet;
-use std::net::Ipv4Addr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
@@ -49,7 +49,8 @@ struct PendingPacket {
     data: Vec<u8>,
     proto: Proto,
     local_port: u16,
-    remote_ip: Ipv4Addr,
+    local_ip: IpAddr,
+    remote_ip: IpAddr,
     remote_port: u16,
     on_send: bool,
 }
@@ -86,7 +87,7 @@ impl InterceptorController {
             .spawn(move || {
                 run_dns_worker(dns_state, dns_ndis, dns_rx);
             })?;
-        let log_throttle = Arc::new(DashMap::<(u32, Ipv4Addr, u16), Instant>::new());
+        let log_throttle = Arc::new(DashMap::<(u32, IpAddr, u16), Instant>::new());
 
         let worker_state = Arc::clone(&state);
         let worker_ndis = Arc::clone(&ndis);
@@ -356,7 +357,7 @@ fn run_ndisapi_loop(
     ctrl: Arc<InterceptorController>,
     ndis: Arc<SharedNdisapi>,
     pending_tx: Sender<PendingPacket>,
-    log_throttle: Arc<DashMap<(u32, Ipv4Addr, u16), Instant>>,
+    log_throttle: Arc<DashMap<(u32, IpAddr, u16), Instant>>,
 ) -> Result<()> {
     let adapters = select_active_adapters(&ndis, &state)?;
     let mut guard = AdaptersGuard {
@@ -483,6 +484,25 @@ fn run_ndisapi_loop(
     Ok(())
 }
 
+fn bypass_ipv4_packet(
+    src: Ipv4Addr,
+    dst: Ipv4Addr,
+    src_port: u16,
+    dst_port: u16,
+    on_send: bool,
+    is_dns: bool,
+) -> bool {
+    let remote = if on_send { dst } else { src };
+    src.is_loopback()
+        || dst.is_loopback()
+        || remote.is_multicast()
+        || remote.is_broadcast()
+        || remote.is_unspecified()
+        || src_port == 5353
+        || dst_port == 5353
+        || (!is_dns && is_bypass_ipv4(remote))
+}
+
 enum PacketDecision {
     PassThrough,
     Deferred,
@@ -494,12 +514,60 @@ fn classify_packet(
     state: &AppState,
     pending_tx: &Sender<PendingPacket>,
     adapter_handle_raw: usize,
-    log_throttle: &DashMap<(u32, Ipv4Addr, u16), Instant>,
+    log_throttle: &DashMap<(u32, IpAddr, u16), Instant>,
 ) -> PacketDecision {
     let Ok(parsed) = SlicedPacket::from_ethernet(buf.get_data()) else {
         return PacketDecision::PassThrough;
     };
 
+    if let Some(NetSlice::Ipv6(ref ipv6)) = parsed.net {
+        if !on_send {
+            return PacketDecision::PassThrough;
+        }
+        let src = ipv6.header().source_addr();
+        let dst = ipv6.header().destination_addr();
+        if ipv6_bypass(src, dst) {
+            return PacketDecision::PassThrough;
+        }
+        let (proto, local_port, remote_port, fin_or_rst) = match parsed.transport {
+            Some(TransportSlice::Tcp(tcp)) => (
+                Proto::Tcp,
+                tcp.source_port(),
+                tcp.destination_port(),
+                tcp.fin() || tcp.rst(),
+            ),
+            Some(TransportSlice::Udp(udp)) => {
+                (Proto::Udp, udp.source_port(), udp.destination_port(), false)
+            }
+            _ => return PacketDecision::PassThrough,
+        };
+        let local_ip = IpAddr::V6(src);
+        let remote_ip = IpAddr::V6(dst);
+        if let Some(owner) = state.process_table.lookup_port(proto, local_ip, local_port) {
+            if fin_or_rst {
+                state
+                    .process_table
+                    .invalidate_port(proto, local_ip, local_port);
+            }
+            if ipv6_should_drop(&owner) {
+                log_ipv6_drop(&owner, remote_ip, remote_port, state, log_throttle);
+                return PacketDecision::Deferred;
+            }
+            return PacketDecision::PassThrough;
+        }
+        let pending = PendingPacket {
+            adapter_handle_raw,
+            data: buf.get_data().to_vec(),
+            proto,
+            local_port,
+            local_ip,
+            remote_ip,
+            remote_port,
+            on_send,
+        };
+        let _ = pending_tx.try_send(pending);
+        return PacketDecision::Deferred;
+    }
     let Some(NetSlice::Ipv4(ipv4)) = parsed.net else {
         return PacketDecision::PassThrough;
     };
@@ -519,19 +587,13 @@ fn classify_packet(
         _ => return PacketDecision::PassThrough,
     };
 
-    let absolute_bypass = |ip: Ipv4Addr| {
-        ip.is_loopback() || ip.is_multicast() || ip.is_broadcast() || ip.is_unspecified()
-    };
-    if absolute_bypass(src_ip) || absolute_bypass(dst_ip) || src_port == 5353 || dst_port == 5353 {
-        return PacketDecision::PassThrough;
-    }
     let is_dns = proto == Proto::Udp
         && if on_send {
             dst_port == 53
         } else {
             src_port == 53
         };
-    if !is_dns && (is_bypass_ipv4(src_ip) || is_bypass_ipv4(dst_ip)) {
+    if bypass_ipv4_packet(src_ip, dst_ip, src_port, dst_port, on_send, is_dns) {
         return PacketDecision::PassThrough;
     }
 
@@ -541,9 +603,13 @@ fn classify_packet(
         (dst_port, src_ip, src_port)
     };
 
-    if !is_dns && let Some(owner) = state.process_table.lookup_port(proto, local_port) {
+    let local_ip = IpAddr::V4(if on_send { src_ip } else { dst_ip });
+    let remote_ip = IpAddr::V4(remote_ip);
+    if !is_dns && let Some(owner) = state.process_table.lookup_port(proto, local_ip, local_port) {
         if tcp_fin_or_rst {
-            state.process_table.invalidate_port(proto, local_port);
+            state
+                .process_table
+                .invalidate_port(proto, local_ip, local_port);
         }
         log_if_proxy(&owner, proto, remote_ip, remote_port, state, log_throttle);
         return PacketDecision::PassThrough;
@@ -558,6 +624,7 @@ fn classify_packet(
         data: buf.get_data().to_vec(),
         proto,
         local_port,
+        local_ip,
         remote_ip,
         remote_port,
         on_send,
@@ -575,13 +642,50 @@ fn classify_packet(
     PacketDecision::Deferred
 }
 
+fn ipv6_bypass(src: Ipv6Addr, dst: Ipv6Addr) -> bool {
+    let exempt = |ip: Ipv6Addr| ip.is_loopback() || ip.is_unicast_link_local() || ip.is_multicast();
+    exempt(src) || exempt(dst)
+}
+
+fn ipv6_should_drop(owner: &PortOwner) -> bool {
+    owner.action == RuleAction::Proxy && !owner.is_mihomo
+}
+
+fn log_ipv6_drop(
+    owner: &PortOwner,
+    remote_ip: IpAddr,
+    remote_port: u16,
+    state: &AppState,
+    throttle: &DashMap<(u32, IpAddr, u16), Instant>,
+) {
+    let key = (owner.pid, remote_ip, remote_port);
+    if throttle
+        .get(&key)
+        .is_some_and(|ts| ts.elapsed() < Duration::from_secs(2))
+    {
+        return;
+    }
+    throttle.insert(key, Instant::now());
+    state.log(
+        LogLevel::Info,
+        LogCategory::Interceptor,
+        Some(owner.pid),
+        Some(owner.exe_name.clone()),
+        Some("IPv6 DROP".into()),
+        format!(
+            "IPv6 {} ({}) -> [{remote_ip}]:{remote_port}",
+            owner.exe_name, owner.pid
+        ),
+    );
+}
+
 fn log_if_proxy(
     owner: &PortOwner,
     proto: Proto,
-    remote_ip: Ipv4Addr,
+    remote_ip: IpAddr,
     remote_port: u16,
     state: &AppState,
-    log_throttle: &DashMap<(u32, Ipv4Addr, u16), Instant>,
+    log_throttle: &DashMap<(u32, IpAddr, u16), Instant>,
 ) {
     if owner.action != RuleAction::Proxy || owner.is_mihomo {
         return;
@@ -612,7 +716,7 @@ fn run_pending_worker(
     state: Arc<AppState>,
     ndis: Arc<SharedNdisapi>,
     pending_rx: Receiver<PendingPacket>,
-    log_throttle: Arc<DashMap<(u32, Ipv4Addr, u16), Instant>>,
+    log_throttle: Arc<DashMap<(u32, IpAddr, u16), Instant>>,
     dns_tx: Sender<(PendingPacket, Option<PortOwner>)>,
 ) {
     while let Ok(first) = pending_rx.recv() {
@@ -629,14 +733,31 @@ fn run_pending_worker(
 
         for pkt in batch {
             let owner = if let Some(found) =
-                state.process_table.lookup_port(pkt.proto, pkt.local_port)
+                state
+                    .process_table
+                    .lookup_port(pkt.proto, pkt.local_ip, pkt.local_port)
             {
                 Some(found)
             } else {
-                state
-                    .process_table
-                    .refresh_and_resolve(pkt.proto, pkt.local_port, &cfg, mihomo_pid)
+                state.process_table.refresh_and_resolve(
+                    pkt.proto,
+                    pkt.local_ip,
+                    pkt.local_port,
+                    &cfg,
+                    mihomo_pid,
+                )
             };
+
+            if pkt.local_ip.is_ipv6() {
+                if let Some(owner) = &owner {
+                    if ipv6_should_drop(owner) {
+                        log_ipv6_drop(owner, pkt.remote_ip, pkt.remote_port, &state, &log_throttle);
+                        continue;
+                    }
+                    reinject_packet(&ndis, &pkt, &pkt.data, true);
+                }
+                continue;
+            }
 
             if pkt.proto == Proto::Udp && pkt.remote_port == 53 {
                 match dns_tx.try_send((pkt, owner)) {
@@ -892,6 +1013,40 @@ mod dns_attribution_tests {
             last_seen: Instant::now(),
         }
     }
+    #[test]
+    fn ipv6_bypass_and_owner_decisions() {
+        let public: Ipv6Addr = "2001:4860:4860::8888".parse().unwrap();
+        let local: Ipv6Addr = "2001:db8::1".parse().unwrap();
+        assert!(!ipv6_bypass(local, public));
+        assert!(ipv6_bypass(Ipv6Addr::LOCALHOST, public));
+        assert!(ipv6_bypass(local, "fe80::1".parse().unwrap()));
+        assert!(ipv6_bypass(local, "ff02::1".parse().unwrap()));
+        let mut proxy = owner(1, RuleAction::Proxy);
+        assert!(ipv6_should_drop(&proxy));
+        proxy.is_mihomo = true;
+        assert!(!ipv6_should_drop(&proxy));
+        assert!(!ipv6_should_drop(&owner(2, RuleAction::Direct)));
+    }
+
+    #[test]
+    fn bypass_checks_remote_address_and_preserves_router_dns() {
+        let local = Ipv4Addr::new(192, 168, 1, 10);
+        let public = Ipv4Addr::new(8, 8, 8, 8);
+        let router = Ipv4Addr::new(192, 168, 1, 1);
+        assert!(!bypass_ipv4_packet(local, public, 40000, 443, true, false));
+        assert!(!bypass_ipv4_packet(public, local, 443, 40000, false, false));
+        assert!(bypass_ipv4_packet(local, router, 40000, 443, true, false));
+        assert!(!bypass_ipv4_packet(local, router, 40000, 53, true, true));
+        assert!(bypass_ipv4_packet(
+            Ipv4Addr::LOCALHOST,
+            public,
+            40000,
+            443,
+            true,
+            false
+        ));
+    }
+
     #[test]
     fn coalescing_selects_proxy_regardless_of_order() {
         for owners in [

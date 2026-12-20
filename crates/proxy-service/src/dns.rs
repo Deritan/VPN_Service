@@ -18,13 +18,11 @@ use proxy_common::config::RuleAction;
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpStream};
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use windows::Win32::Foundation::{
-    ERROR_BUFFER_OVERFLOW, ERROR_NO_MORE_ITEMS, ERROR_SUCCESS,
-};
+use windows::Win32::Foundation::{ERROR_BUFFER_OVERFLOW, ERROR_NO_MORE_ITEMS, ERROR_SUCCESS};
 use windows::Win32::NetworkManagement::IpHelper::{
     GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_DNS_SERVER, GAA_FLAG_SKIP_MULTICAST, GetAdaptersAddresses,
     IP_ADAPTER_ADDRESSES_LH,
@@ -41,339 +39,344 @@ use windows::core::{PCWSTR, PWSTR};
 pub const ETW_SESSION_NAME: &str = "VpnProxyRouterDnsEtw";
 #[cfg(any())]
 mod etw {
-use super::*;
-use std::collections::VecDeque;
-use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
-use std::thread::JoinHandle;
-use ferrisetw::EventRecord;
-use ferrisetw::native::TraceHandle;
-use ferrisetw::parser::Parser;
-use ferrisetw::provider::Provider;
-use ferrisetw::schema_locator::SchemaLocator;
-use ferrisetw::trace::{TraceProperties, TraceTrait, UserTrace};
-use proxy_common::logging::{LogCategory, LogLevel};
-use windows::Win32::Foundation::{ERROR_WMI_INSTANCE_NOT_FOUND, WIN32_ERROR};
-use windows::Win32::System::Diagnostics::Etw::{CONTROLTRACE_HANDLE, ControlTraceW, EVENT_TRACE_CONTROL, EVENT_TRACE_CONTROL_FLUSH, EVENT_TRACE_CONTROL_STOP, EVENT_TRACE_PROPERTIES, WNODE_FLAG_TRACED_GUID};
-use crate::AppState;
+    use super::*;
+    use crate::AppState;
+    use ferrisetw::EventRecord;
+    use ferrisetw::native::TraceHandle;
+    use ferrisetw::parser::Parser;
+    use ferrisetw::provider::Provider;
+    use ferrisetw::schema_locator::SchemaLocator;
+    use ferrisetw::trace::{TraceProperties, TraceTrait, UserTrace};
+    use proxy_common::logging::{LogCategory, LogLevel};
+    use std::collections::VecDeque;
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
+    use std::thread::JoinHandle;
+    use windows::Win32::Foundation::{ERROR_WMI_INSTANCE_NOT_FOUND, WIN32_ERROR};
+    use windows::Win32::System::Diagnostics::Etw::{
+        CONTROLTRACE_HANDLE, ControlTraceW, EVENT_TRACE_CONTROL, EVENT_TRACE_CONTROL_FLUSH,
+        EVENT_TRACE_CONTROL_STOP, EVENT_TRACE_PROPERTIES, WNODE_FLAG_TRACED_GUID,
+    };
 
-/// Event ID 3006 провайдера `Microsoft-Windows-DNS-Client` («DNS query is called»).
-const DNS_CLIENT_QUERY_EVENT_ID: u16 = 3006;
-/// GUID провайдера `Microsoft-Windows-DNS-Client`.
-const DNS_CLIENT_PROVIDER_GUID: &str = "1c95126e-7eea-49a9-a3fe-a378b03ddb4d";
+    /// Event ID 3006 провайдера `Microsoft-Windows-DNS-Client` («DNS query is called»).
+    const DNS_CLIENT_QUERY_EVENT_ID: u16 = 3006;
+    /// GUID провайдера `Microsoft-Windows-DNS-Client`.
+    const DNS_CLIENT_PROVIDER_GUID: &str = "1c95126e-7eea-49a9-a3fe-a378b03ddb4d";
 
+    /// Минимальный интервал между принудительными FLUSH ETW-сессии (батчинг 10–15 мс).
+    const ETW_FLUSH_MIN_INTERVAL: Duration = Duration::from_millis(12);
+    /// Сколько живёт событие ETW в таблице корреляции.
+    const ETW_EVENT_RETENTION: Duration = Duration::from_millis(2000);
 
-/// Минимальный интервал между принудительными FLUSH ETW-сессии (батчинг 10–15 мс).
-const ETW_FLUSH_MIN_INTERVAL: Duration = Duration::from_millis(12);
-/// Сколько живёт событие ETW в таблице корреляции.
-const ETW_EVENT_RETENTION: Duration = Duration::from_millis(2000);
+    // ---------------------------------------------------------------------------
+    // ETW: ControlTraceW по имени сессии
+    // ---------------------------------------------------------------------------
 
-// ---------------------------------------------------------------------------
-// ETW: ControlTraceW по имени сессии
-// ---------------------------------------------------------------------------
+    /// Вызывает `ControlTraceW` по имени сессии (CONTROLTRACE_HANDLE = 0).
+    /// Буфер выровнен под `EVENT_TRACE_PROPERTIES` и содержит имя сессии после структуры.
+    pub fn control_trace_by_name(name: &str, control: EVENT_TRACE_CONTROL) -> WIN32_ERROR {
+        let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+        let name_bytes = wide.len() * 2;
+        let header_size = std::mem::size_of::<EVENT_TRACE_PROPERTIES>();
+        let total = header_size + name_bytes;
+        // Выравнивание 8 байт, чтобы приведение к *mut EVENT_TRACE_PROPERTIES было корректным.
+        let mut storage = vec![0u64; total.div_ceil(8)];
 
-/// Вызывает `ControlTraceW` по имени сессии (CONTROLTRACE_HANDLE = 0).
-/// Буфер выровнен под `EVENT_TRACE_PROPERTIES` и содержит имя сессии после структуры.
-pub fn control_trace_by_name(name: &str, control: EVENT_TRACE_CONTROL) -> WIN32_ERROR {
-    let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
-    let name_bytes = wide.len() * 2;
-    let header_size = std::mem::size_of::<EVENT_TRACE_PROPERTIES>();
-    let total = header_size + name_bytes;
-    // Выравнивание 8 байт, чтобы приведение к *mut EVENT_TRACE_PROPERTIES было корректным.
-    let mut storage = vec![0u64; total.div_ceil(8)];
+        unsafe {
+            let props = storage.as_mut_ptr() as *mut EVENT_TRACE_PROPERTIES;
+            (*props).Wnode.BufferSize = total as u32;
+            (*props).Wnode.Flags = WNODE_FLAG_TRACED_GUID;
+            (*props).LoggerNameOffset = header_size as u32;
+            (*props).LogFileNameOffset = 0;
 
-    unsafe {
-        let props = storage.as_mut_ptr() as *mut EVENT_TRACE_PROPERTIES;
-        (*props).Wnode.BufferSize = total as u32;
-        (*props).Wnode.Flags = WNODE_FLAG_TRACED_GUID;
-        (*props).LoggerNameOffset = header_size as u32;
-        (*props).LogFileNameOffset = 0;
+            let name_dst = (storage.as_mut_ptr() as *mut u8).add(header_size) as *mut u16;
+            std::ptr::copy_nonoverlapping(wide.as_ptr(), name_dst, wide.len());
 
-        let name_dst = (storage.as_mut_ptr() as *mut u8).add(header_size) as *mut u16;
-        std::ptr::copy_nonoverlapping(wide.as_ptr(), name_dst, wide.len());
-
-        ControlTraceW(
-            CONTROLTRACE_HANDLE { Value: 0 },
-            PCWSTR(wide.as_ptr()),
-            props,
-            control,
-        )
-    }
-}
-
-/// Останавливает ETW-сессию по имени; отсутствие сессии (`ERROR_WMI_INSTANCE_NOT_FOUND`)
-/// не считается ошибкой.
-pub fn stop_etw_session(name: &str) -> WIN32_ERROR {
-    let res = control_trace_by_name(name, EVENT_TRACE_CONTROL_STOP);
-    if res != ERROR_SUCCESS && res != ERROR_WMI_INSTANCE_NOT_FOUND {
-        tracing::warn!(code = res.0, session = name, "ControlTraceW(STOP) вернул ошибку");
-    }
-    res
-}
-
-// ---------------------------------------------------------------------------
-// ETW-коррелятор
-// ---------------------------------------------------------------------------
-
-#[derive(Debug, Clone)]
-pub struct EtwDnsEvent {
-    pub domain: String,
-    pub qtype: Option<u16>,
-    pub pid: u32,
-    pub at: Instant,
-}
-
-/// Таблица корреляции «нормализованное доменное имя -> недавние события 3006».
-pub struct EtwDnsCorrelator {
-    events: Mutex<HashMap<String, VecDeque<EtwDnsEvent>>>,
-    last_flush: Mutex<Option<Instant>>,
-}
-
-impl Default for EtwDnsCorrelator {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl EtwDnsCorrelator {
-    pub fn new() -> Self {
-        Self {
-            events: Mutex::new(HashMap::new()),
-            last_flush: Mutex::new(None),
+            ControlTraceW(
+                CONTROLTRACE_HANDLE { Value: 0 },
+                PCWSTR(wide.as_ptr()),
+                props,
+                control,
+            )
         }
     }
 
-    /// Регистрирует событие 3006. `pid` — инициатор запроса из `EVENT_HEADER.ProcessId`.
-    pub fn record(&self, raw_name: &str, qtype: Option<u16>, pid: u32) {
-        let domain = normalize_dns_name(raw_name);
-        if domain.is_empty() || pid == 0 {
-            return;
-        }
-        let now = Instant::now();
-        if let Ok(mut map) = self.events.lock() {
-            if map.len() > 4096 {
-                map.retain(|_, dq| {
-                    dq.iter()
-                        .any(|e| now.saturating_duration_since(e.at) <= ETW_EVENT_RETENTION)
-                });
-                if map.len() > 4096 {
-                    map.clear();
-                }
-            }
-            let dq = map.entry(domain.clone()).or_default();
-            dq.retain(|e| now.saturating_duration_since(e.at) <= ETW_EVENT_RETENTION);
-            dq.push_back(EtwDnsEvent {
-                domain,
-                qtype,
-                pid,
-                at: now,
-            });
-            while dq.len() > 32 {
-                dq.pop_front();
-            }
-        }
-    }
-
-    /// Возвращает события для `domain` (с учётом `qtype`, если он известен) не старше `window`.
-    pub fn matching(&self, domain: &str, qtype: u16, window: Duration) -> Vec<EtwDnsEvent> {
-        let now = Instant::now();
-        let Ok(mut map) = self.events.lock() else {
-            return Vec::new();
-        };
-        let Some(dq) = map.get_mut(domain) else {
-            return Vec::new();
-        };
-        dq.retain(|e| now.saturating_duration_since(e.at) <= ETW_EVENT_RETENTION);
-        dq.iter()
-            .filter(|e| {
-                now.saturating_duration_since(e.at) <= window
-                    && (e.qtype.is_none() || e.qtype == Some(qtype))
-            })
-            .cloned()
-            .collect()
-    }
-
-    /// Принудительный FLUSH ETW-сессии не чаще раза в 12 мс. Возвращает `true`, если FLUSH был вызван.
-    pub fn flush_rate_limited(&self) -> bool {
-        let now = Instant::now();
-        let Ok(mut last) = self.last_flush.lock() else {
-            return false;
-        };
-        let should_flush = last
-            .map(|t| now.saturating_duration_since(t) >= ETW_FLUSH_MIN_INTERVAL)
-            .unwrap_or(true);
-        if !should_flush {
-            return false;
-        }
-        *last = Some(now);
-        drop(last);
-        let _ = control_trace_by_name(ETW_SESSION_NAME, EVENT_TRACE_CONTROL_FLUSH);
-        true
-    }
-
-    pub fn clear(&self) {
-        if let Ok(mut map) = self.events.lock() {
-            map.clear();
-        }
-    }
-}
-
-// ---------------------------------------------------------------------------
-// ETW-контроллер (жизненный цикл сессии)
-// ---------------------------------------------------------------------------
-
-/// Управляет временем жизни ETW-сессии и потока `ProcessTrace`.
-pub struct DnsEtwController {
-    correlator: Arc<EtwDnsCorrelator>,
-    thread: Mutex<Option<JoinHandle<()>>>,
-    stopped: AtomicBool,
-}
-
-impl DnsEtwController {
-    /// Синхронно запускает ETW-сессию. Перед `StartTraceW` всегда делает STOP по имени
-    /// (игнорируя «не найдено»), при ошибке делает ещё одну попытку после STOP —
-    /// это исключает конфликт `ERROR_ALREADY_EXISTS` (183).
-    pub fn start(state: Arc<AppState>) -> Result<Arc<Self>> {
-        let correlator = Arc::clone(&state.dns_correlator);
-
-        let pre_stop = control_trace_by_name(ETW_SESSION_NAME, EVENT_TRACE_CONTROL_STOP);
-        if pre_stop != ERROR_SUCCESS && pre_stop != ERROR_WMI_INSTANCE_NOT_FOUND {
-            state.log(
-                LogLevel::Debug,
-                LogCategory::Dns,
-                None,
-                None,
-                None,
-                format!("ETW STOP перед стартом вернул код {}", pre_stop.0),
+    /// Останавливает ETW-сессию по имени; отсутствие сессии (`ERROR_WMI_INSTANCE_NOT_FOUND`)
+    /// не считается ошибкой.
+    pub fn stop_etw_session(name: &str) -> WIN32_ERROR {
+        let res = control_trace_by_name(name, EVENT_TRACE_CONTROL_STOP);
+        if res != ERROR_SUCCESS && res != ERROR_WMI_INSTANCE_NOT_FOUND {
+            tracing::warn!(
+                code = res.0,
+                session = name,
+                "ControlTraceW(STOP) вернул ошибку"
             );
         }
+        res
+    }
 
-        let (tx, rx) = crossbeam_channel::bounded::<std::result::Result<(), String>>(1);
-        let cb_correlator = Arc::clone(&correlator);
-        let thread = std::thread::Builder::new()
-            .name("dns-etw".into())
-            .spawn(move || {
-                let started = start_user_trace(Arc::clone(&cb_correlator)).or_else(|first| {
-                    // Возможный остаток прошлой сессии (в т.ч. ERROR_ALREADY_EXISTS 183):
-                    // останавливаем по имени и пробуем ещё раз.
-                    let _ = control_trace_by_name(ETW_SESSION_NAME, EVENT_TRACE_CONTROL_STOP);
-                    start_user_trace(Arc::clone(&cb_correlator))
-                        .map_err(|second| format!("{first}; после STOP: {second}"))
-                });
+    // ---------------------------------------------------------------------------
+    // ETW-коррелятор
+    // ---------------------------------------------------------------------------
 
-                match started {
-                    Ok((trace, handle)) => {
-                        let _ = tx.send(Ok(()));
-                        let res = <UserTrace as TraceTrait>::process_from_handle(handle);
-                        if let Err(e) = res {
-                            tracing::debug!(?e, "ETW DNS ProcessTrace завершился");
-                        }
-                        drop(trace);
-                        tracing::debug!("ETW-сессия {} остановлена", ETW_SESSION_NAME);
-                    }
-                    Err(e) => {
-                        let _ = tx.send(Err(e));
+    #[derive(Debug, Clone)]
+    pub struct EtwDnsEvent {
+        pub domain: String,
+        pub qtype: Option<u16>,
+        pub pid: u32,
+        pub at: Instant,
+    }
+
+    /// Таблица корреляции «нормализованное доменное имя -> недавние события 3006».
+    pub struct EtwDnsCorrelator {
+        events: Mutex<HashMap<String, VecDeque<EtwDnsEvent>>>,
+        last_flush: Mutex<Option<Instant>>,
+    }
+
+    impl Default for EtwDnsCorrelator {
+        fn default() -> Self {
+            Self::new()
+        }
+    }
+
+    impl EtwDnsCorrelator {
+        pub fn new() -> Self {
+            Self {
+                events: Mutex::new(HashMap::new()),
+                last_flush: Mutex::new(None),
+            }
+        }
+
+        /// Регистрирует событие 3006. `pid` — инициатор запроса из `EVENT_HEADER.ProcessId`.
+        pub fn record(&self, raw_name: &str, qtype: Option<u16>, pid: u32) {
+            let domain = normalize_dns_name(raw_name);
+            if domain.is_empty() || pid == 0 {
+                return;
+            }
+            let now = Instant::now();
+            if let Ok(mut map) = self.events.lock() {
+                if map.len() > 4096 {
+                    map.retain(|_, dq| {
+                        dq.iter()
+                            .any(|e| now.saturating_duration_since(e.at) <= ETW_EVENT_RETENTION)
+                    });
+                    if map.len() > 4096 {
+                        map.clear();
                     }
                 }
-            })
-            .context("Не удалось создать поток dns-etw")?;
+                let dq = map.entry(domain.clone()).or_default();
+                dq.retain(|e| now.saturating_duration_since(e.at) <= ETW_EVENT_RETENTION);
+                dq.push_back(EtwDnsEvent {
+                    domain,
+                    qtype,
+                    pid,
+                    at: now,
+                });
+                while dq.len() > 32 {
+                    dq.pop_front();
+                }
+            }
+        }
 
-        match rx.recv_timeout(Duration::from_secs(5)) {
-            Ok(Ok(())) => {
+        /// Возвращает события для `domain` (с учётом `qtype`, если он известен) не старше `window`.
+        pub fn matching(&self, domain: &str, qtype: u16, window: Duration) -> Vec<EtwDnsEvent> {
+            let now = Instant::now();
+            let Ok(mut map) = self.events.lock() else {
+                return Vec::new();
+            };
+            let Some(dq) = map.get_mut(domain) else {
+                return Vec::new();
+            };
+            dq.retain(|e| now.saturating_duration_since(e.at) <= ETW_EVENT_RETENTION);
+            dq.iter()
+                .filter(|e| {
+                    now.saturating_duration_since(e.at) <= window
+                        && (e.qtype.is_none() || e.qtype == Some(qtype))
+                })
+                .cloned()
+                .collect()
+        }
+
+        /// Принудительный FLUSH ETW-сессии не чаще раза в 12 мс. Возвращает `true`, если FLUSH был вызван.
+        pub fn flush_rate_limited(&self) -> bool {
+            let now = Instant::now();
+            let Ok(mut last) = self.last_flush.lock() else {
+                return false;
+            };
+            let should_flush = last
+                .map(|t| now.saturating_duration_since(t) >= ETW_FLUSH_MIN_INTERVAL)
+                .unwrap_or(true);
+            if !should_flush {
+                return false;
+            }
+            *last = Some(now);
+            drop(last);
+            let _ = control_trace_by_name(ETW_SESSION_NAME, EVENT_TRACE_CONTROL_FLUSH);
+            true
+        }
+
+        pub fn clear(&self) {
+            if let Ok(mut map) = self.events.lock() {
+                map.clear();
+            }
+        }
+    }
+
+    // ---------------------------------------------------------------------------
+    // ETW-контроллер (жизненный цикл сессии)
+    // ---------------------------------------------------------------------------
+
+    /// Управляет временем жизни ETW-сессии и потока `ProcessTrace`.
+    pub struct DnsEtwController {
+        correlator: Arc<EtwDnsCorrelator>,
+        thread: Mutex<Option<JoinHandle<()>>>,
+        stopped: AtomicBool,
+    }
+
+    impl DnsEtwController {
+        /// Синхронно запускает ETW-сессию. Перед `StartTraceW` всегда делает STOP по имени
+        /// (игнорируя «не найдено»), при ошибке делает ещё одну попытку после STOP —
+        /// это исключает конфликт `ERROR_ALREADY_EXISTS` (183).
+        pub fn start(state: Arc<AppState>) -> Result<Arc<Self>> {
+            let correlator = Arc::clone(&state.dns_correlator);
+
+            let pre_stop = control_trace_by_name(ETW_SESSION_NAME, EVENT_TRACE_CONTROL_STOP);
+            if pre_stop != ERROR_SUCCESS && pre_stop != ERROR_WMI_INSTANCE_NOT_FOUND {
                 state.log(
-                    LogLevel::Info,
+                    LogLevel::Debug,
                     LogCategory::Dns,
                     None,
                     None,
                     None,
-                    format!("ETW-сессия DNS-Client ({ETW_SESSION_NAME}) запущена"),
+                    format!("ETW STOP перед стартом вернул код {}", pre_stop.0),
                 );
-                Ok(Arc::new(Self {
-                    correlator,
-                    thread: Mutex::new(Some(thread)),
-                    stopped: AtomicBool::new(false),
-                }))
             }
-            Ok(Err(e)) => {
-                let _ = thread.join();
-                bail!("Не удалось запустить ETW-сессию DNS-Client: {e}");
+
+            let (tx, rx) = crossbeam_channel::bounded::<std::result::Result<(), String>>(1);
+            let cb_correlator = Arc::clone(&correlator);
+            let thread = std::thread::Builder::new()
+                .name("dns-etw".into())
+                .spawn(move || {
+                    let started = start_user_trace(Arc::clone(&cb_correlator)).or_else(|first| {
+                        // Возможный остаток прошлой сессии (в т.ч. ERROR_ALREADY_EXISTS 183):
+                        // останавливаем по имени и пробуем ещё раз.
+                        let _ = control_trace_by_name(ETW_SESSION_NAME, EVENT_TRACE_CONTROL_STOP);
+                        start_user_trace(Arc::clone(&cb_correlator))
+                            .map_err(|second| format!("{first}; после STOP: {second}"))
+                    });
+
+                    match started {
+                        Ok((trace, handle)) => {
+                            let _ = tx.send(Ok(()));
+                            let res = <UserTrace as TraceTrait>::process_from_handle(handle);
+                            if let Err(e) = res {
+                                tracing::debug!(?e, "ETW DNS ProcessTrace завершился");
+                            }
+                            drop(trace);
+                            tracing::debug!("ETW-сессия {} остановлена", ETW_SESSION_NAME);
+                        }
+                        Err(e) => {
+                            let _ = tx.send(Err(e));
+                        }
+                    }
+                })
+                .context("Не удалось создать поток dns-etw")?;
+
+            match rx.recv_timeout(Duration::from_secs(5)) {
+                Ok(Ok(())) => {
+                    state.log(
+                        LogLevel::Info,
+                        LogCategory::Dns,
+                        None,
+                        None,
+                        None,
+                        format!("ETW-сессия DNS-Client ({ETW_SESSION_NAME}) запущена"),
+                    );
+                    Ok(Arc::new(Self {
+                        correlator,
+                        thread: Mutex::new(Some(thread)),
+                        stopped: AtomicBool::new(false),
+                    }))
+                }
+                Ok(Err(e)) => {
+                    let _ = thread.join();
+                    bail!("Не удалось запустить ETW-сессию DNS-Client: {e}");
+                }
+                Err(_) => {
+                    let _ = control_trace_by_name(ETW_SESSION_NAME, EVENT_TRACE_CONTROL_STOP);
+                    let _ = thread.join();
+                    bail!("Таймаут запуска ETW-сессии DNS-Client");
+                }
             }
-            Err(_) => {
-                let _ = control_trace_by_name(ETW_SESSION_NAME, EVENT_TRACE_CONTROL_STOP);
-                let _ = thread.join();
-                bail!("Таймаут запуска ETW-сессии DNS-Client");
+        }
+
+        /// Останавливает ETW-сессию по имени, дожидается потока `ProcessTrace`,
+        /// затем ещё раз вызывает STOP по имени (игнорируя «не найдено»).
+        pub fn stop(&self) {
+            if self.stopped.swap(true, Ordering::SeqCst) {
+                return;
             }
+            let _ = control_trace_by_name(ETW_SESSION_NAME, EVENT_TRACE_CONTROL_STOP);
+            if let Ok(mut g) = self.thread.lock()
+                && let Some(h) = g.take()
+            {
+                let _ = h.join();
+            }
+            let _ = stop_etw_session(ETW_SESSION_NAME);
+            self.correlator.clear();
         }
     }
 
-    /// Останавливает ETW-сессию по имени, дожидается потока `ProcessTrace`,
-    /// затем ещё раз вызывает STOP по имени (игнорируя «не найдено»).
-    pub fn stop(&self) {
-        if self.stopped.swap(true, Ordering::SeqCst) {
-            return;
+    impl Drop for DnsEtwController {
+        fn drop(&mut self) {
+            self.stop();
         }
-        let _ = control_trace_by_name(ETW_SESSION_NAME, EVENT_TRACE_CONTROL_STOP);
-        if let Ok(mut g) = self.thread.lock()
-            && let Some(h) = g.take()
-        {
-            let _ = h.join();
-        }
-        let _ = stop_etw_session(ETW_SESSION_NAME);
-        self.correlator.clear();
     }
-}
 
-impl Drop for DnsEtwController {
-    fn drop(&mut self) {
-        self.stop();
+    fn start_user_trace(
+        correlator: Arc<EtwDnsCorrelator>,
+    ) -> std::result::Result<(UserTrace, TraceHandle), String> {
+        let callback_correlator = Arc::clone(&correlator);
+        let provider = Provider::by_guid(DNS_CLIENT_PROVIDER_GUID)
+            .add_callback(
+                move |record: &EventRecord, schema_locator: &SchemaLocator| {
+                    if record.event_id() != DNS_CLIENT_QUERY_EVENT_ID {
+                        return;
+                    }
+                    let Ok(schema) = schema_locator.event_schema(record) else {
+                        return;
+                    };
+                    let parser = Parser::create(record, &schema);
+                    let Ok(query_name) = parser.try_parse::<String>("QueryName") else {
+                        return;
+                    };
+                    // QueryType в манифесте может быть UInt16 или UInt32 — пробуем оба варианта.
+                    let qtype = parser.try_parse::<u16>("QueryType").ok().or_else(|| {
+                        parser
+                            .try_parse::<u32>("QueryType")
+                            .ok()
+                            .and_then(|v| u16::try_from(v).ok())
+                    });
+                    // Реальный PID инициатора запроса — EVENT_HEADER.ProcessId (dnsapi.dll работает в контексте приложения).
+                    callback_correlator.record(&query_name, qtype, record.process_id());
+                },
+            )
+            .build();
+
+        let props = TraceProperties {
+            buffer_size: 64,
+            ..Default::default()
+        };
+
+        UserTrace::new()
+            .named(ETW_SESSION_NAME.to_string())
+            .set_trace_properties(props)
+            .enable(provider)
+            .start()
+            .map_err(|e| format!("{e:?}"))
     }
-}
 
-fn start_user_trace(
-    correlator: Arc<EtwDnsCorrelator>,
-) -> std::result::Result<(UserTrace, TraceHandle), String> {
-    let callback_correlator = Arc::clone(&correlator);
-    let provider = Provider::by_guid(DNS_CLIENT_PROVIDER_GUID)
-        .add_callback(move |record: &EventRecord, schema_locator: &SchemaLocator| {
-            if record.event_id() != DNS_CLIENT_QUERY_EVENT_ID {
-                return;
-            }
-            let Ok(schema) = schema_locator.event_schema(record) else {
-                return;
-            };
-            let parser = Parser::create(record, &schema);
-            let Ok(query_name) = parser.try_parse::<String>("QueryName") else {
-                return;
-            };
-            // QueryType в манифесте может быть UInt16 или UInt32 — пробуем оба варианта.
-            let qtype = parser
-                .try_parse::<u16>("QueryType")
-                .ok()
-                .or_else(|| {
-                    parser
-                        .try_parse::<u32>("QueryType")
-                        .ok()
-                        .and_then(|v| u16::try_from(v).ok())
-                });
-            // Реальный PID инициатора запроса — EVENT_HEADER.ProcessId (dnsapi.dll работает в контексте приложения).
-            callback_correlator.record(&query_name, qtype, record.process_id());
-        })
-        .build();
-
-    let props = TraceProperties {
-        buffer_size: 64,
-        ..Default::default()
-    };
-
-    UserTrace::new()
-        .named(ETW_SESSION_NAME.to_string())
-        .set_trace_properties(props)
-        .enable(provider)
-        .start()
-        .map_err(|e| format!("{e:?}"))
-}
-
-// ---------------------------------------------------------------------------
+    // ---------------------------------------------------------------------------
 }
 
 pub const MIN_EDNS_PAYLOAD: u16 = 512;
@@ -381,7 +384,11 @@ pub const MAX_EDNS_PAYLOAD: u16 = 1232;
 const IF_TYPE_SOFTWARE_LOOPBACK: u32 = 24;
 
 pub fn normalize_dns_name(raw: &str) -> String {
-    raw.trim().trim_matches('\0').trim_end_matches('.').trim().to_ascii_lowercase()
+    raw.trim()
+        .trim_matches('\0')
+        .trim_end_matches('.')
+        .trim()
+        .to_ascii_lowercase()
 }
 
 // DNS-пакеты: разбор запроса и сборка ответов (hickory-proto)
@@ -509,7 +516,9 @@ fn finalize_response(info: &DnsQueryInfo, mut resp: Message) -> Result<Vec<u8>> 
         resp.answers.clear();
         resp.authorities.clear();
         resp.additionals.clear();
-        bytes = resp.to_vec().context("Сериализация усечённого DNS-ответа")?;
+        bytes = resp
+            .to_vec()
+            .context("Сериализация усечённого DNS-ответа")?;
     }
     Ok(bytes)
 }
@@ -626,7 +635,8 @@ impl DnsCache {
     }
 
     pub fn set_max_entries(&self, max_entries: usize) {
-        self.max_entries.store(max_entries.max(1), Ordering::Relaxed);
+        self.max_entries
+            .store(max_entries.max(1), Ordering::Relaxed);
     }
 
     fn side(&self, action: RuleAction) -> &CacheSide {
@@ -713,11 +723,7 @@ impl DnsCache {
 
     #[cfg(test)]
     pub fn len(&self, action: RuleAction) -> usize {
-        self.side(action)
-            .map
-            .lock()
-            .map(|m| m.len())
-            .unwrap_or(0)
+        self.side(action).map.lock().map(|m| m.len()).unwrap_or(0)
     }
 }
 
@@ -913,13 +919,12 @@ pub fn patch_dns_ttl_to_one(dns: &mut [u8]) -> Result<usize, &'static str> {
     }
 
     // Применяем изменения только после успешной валидации всего сообщения.
-    Ok(())
-        .map(|_: ()| {
-            for &pos in &ttl_offsets {
-                dns[pos..pos + 4].copy_from_slice(&[0, 0, 0, 1]);
-            }
-            ttl_offsets.len()
-        })
+    Ok(()).map(|_: ()| {
+        for &pos in &ttl_offsets {
+            dns[pos..pos + 4].copy_from_slice(&[0, 0, 0, 1]);
+        }
+        ttl_offsets.len()
+    })
 }
 
 fn ones_complement_sum(data: &[u8], mut acc: u32) -> u32 {
@@ -1286,7 +1291,9 @@ fn raw_reg_value_is_enabled(ty: REG_VALUE_TYPE, data: &[u8]) -> bool {
             return false;
         };
         let t = s.trim();
-        !t.is_empty() && !t.eq_ignore_ascii_case("false") && t.parse::<u64>().map_or(true, |n| n != 0)
+        !t.is_empty()
+            && !t.eq_ignore_ascii_case("false")
+            && t.parse::<u64>().map_or(true, |n| n != 0)
     } else if ty == REG_BINARY {
         data.iter().any(|&b| b != 0)
     } else {
@@ -1306,8 +1313,11 @@ fn list_active_adapters() -> Vec<(String, String)> {
         buf = vec![0usize; (size as usize).div_ceil(std::mem::size_of::<usize>())];
         let ret = unsafe {
             GetAdaptersAddresses(
-                AF_INET.0 as u32, flags, None,
-                Some(buf.as_mut_ptr() as *mut IP_ADAPTER_ADDRESSES_LH), &mut size,
+                AF_INET.0 as u32,
+                flags,
+                None,
+                Some(buf.as_mut_ptr() as *mut IP_ADAPTER_ADDRESSES_LH),
+                &mut size,
             )
         };
         if ret == 0 {
@@ -1352,7 +1362,13 @@ fn format_auto_doh_warning(guid: &str, friendly: &str, source: &str) -> String {
 // The interface tree can contain Doh/Doh6 and then a server address.
 fn find_doh_setting(path: &str, depth: usize) -> Option<String> {
     let key = reg_open(path)?;
-    for value in ["AutoDoh", "DohFlags", "DohAutoFlags", "AutoDohFlags", "DohTemplate"] {
+    for value in [
+        "AutoDoh",
+        "DohFlags",
+        "DohAutoFlags",
+        "AutoDohFlags",
+        "DohTemplate",
+    ] {
         if let Some((ty, data)) = reg_query_raw(key.0, value)
             && raw_reg_value_is_enabled(ty, &data)
         {
@@ -1420,7 +1436,12 @@ mod tests {
 
     #[test]
     fn registry_status_parsing() {
-        let wide = |s: &str| s.encode_utf16().chain([0]).flat_map(u16::to_le_bytes).collect::<Vec<_>>();
+        let wide = |s: &str| {
+            s.encode_utf16()
+                .chain([0])
+                .flat_map(u16::to_le_bytes)
+                .collect::<Vec<_>>()
+        };
         for s in ["", "0", "00", " false ", "FALSE"] {
             assert!(!raw_reg_value_is_enabled(REG_SZ, &wide(s)), "{s:?}");
         }
@@ -1527,7 +1548,10 @@ mod tests {
     fn verify_udp_and_ip_checksums(frame: &[u8]) {
         let layout = parse_udp_dns_frame(frame).expect("layout");
         let ip = layout.ip_offset;
-        let ip_sum = checksum_fold(ones_complement_sum(&frame[ip..ip + layout.ip_header_len], 0));
+        let ip_sum = checksum_fold(ones_complement_sum(
+            &frame[ip..ip + layout.ip_header_len],
+            0,
+        ));
         assert_eq!(ip_sum, 0, "IPv4 header checksum must validate");
 
         let udp = layout.udp_offset;
@@ -1546,7 +1570,10 @@ mod tests {
     fn normalize_names() {
         assert_eq!(normalize_dns_name("Example.COM."), "example.com");
         assert_eq!(normalize_dns_name("  A.B.C.\0 "), "a.b.c");
-        assert_eq!(normalize_dns_name("already-normal.example"), "already-normal.example");
+        assert_eq!(
+            normalize_dns_name("already-normal.example"),
+            "already-normal.example"
+        );
     }
 
     #[test]
@@ -1589,7 +1616,10 @@ mod tests {
         let orig_edns = resp.edns.clone().unwrap();
 
         // Проверяем, что OPT реально присутствует в wire-формате (Type 41).
-        assert!(dns.windows(2).any(|w| w == [0x00, 0x29]), "OPT RR must be in wire message");
+        assert!(
+            dns.windows(2).any(|w| w == [0x00, 0x29]),
+            "OPT RR must be in wire message"
+        );
 
         let patched = patch_dns_ttl_to_one(&mut dns).unwrap();
         assert_eq!(patched, 2, "only A records patched, OPT untouched");
@@ -1711,7 +1741,10 @@ mod tests {
         let resp_frame = build_dns_response_frame(&query_frame, &resp_dns).unwrap();
         assert!(resp_frame.len() >= 60);
         let layout = parse_udp_dns_frame(&resp_frame).unwrap();
-        assert_eq!(layout.dst_mac, client_mac, "dst MAC must be client adapter MAC");
+        assert_eq!(
+            layout.dst_mac, client_mac,
+            "dst MAC must be client adapter MAC"
+        );
         assert_eq!(layout.src_mac, gateway_mac, "src MAC must be gateway MAC");
         assert_eq!(layout.src_ip, router_ip);
         assert_eq!(layout.dst_ip, client_ip);
@@ -1738,21 +1771,55 @@ mod tests {
             2,
             RData::A(hickory_proto::rr::rdata::A(Ipv4Addr::new(5, 6, 7, 8))),
         );
-        let msg = make_response(1, "example.com.", RecordType::A, vec![a], None, ResponseCode::NoError);
+        let msg = make_response(
+            1,
+            "example.com.",
+            RecordType::A,
+            vec![a],
+            None,
+            ResponseCode::NoError,
+        );
 
         let t0 = Instant::now();
         cache.insert(RuleAction::Proxy, key.clone(), msg.clone(), t0);
-        assert!(cache.get(RuleAction::Proxy, &key, t0 + Duration::from_millis(500)).is_some());
-        assert!(cache.get(RuleAction::Direct, &key, t0 + Duration::from_millis(500)).is_none());
-        assert!(cache.get(RuleAction::Proxy, &key, t0 + Duration::from_millis(2500)).is_none());
+        assert!(
+            cache
+                .get(RuleAction::Proxy, &key, t0 + Duration::from_millis(500))
+                .is_some()
+        );
+        assert!(
+            cache
+                .get(RuleAction::Direct, &key, t0 + Duration::from_millis(500))
+                .is_none()
+        );
+        assert!(
+            cache
+                .get(RuleAction::Proxy, &key, t0 + Duration::from_millis(2500))
+                .is_none()
+        );
         assert_eq!(cache.len(RuleAction::Proxy), 0);
         assert_eq!(cache.len(RuleAction::Direct), 0);
 
         // NODATA (без записей) кэшируется с дефолтным TTL 30с и не попадает в чужую сторону.
-        let nodata = make_response(2, "example.com.", RecordType::AAAA, vec![], None, ResponseCode::NoError);
+        let nodata = make_response(
+            2,
+            "example.com.",
+            RecordType::AAAA,
+            vec![],
+            None,
+            ResponseCode::NoError,
+        );
         cache.insert(RuleAction::Direct, key.clone(), nodata, t0);
-        assert!(cache.get(RuleAction::Direct, &key, t0 + Duration::from_secs(10)).is_some());
-        assert!(cache.get(RuleAction::Proxy, &key, t0 + Duration::from_secs(10)).is_none());
+        assert!(
+            cache
+                .get(RuleAction::Direct, &key, t0 + Duration::from_secs(10))
+                .is_some()
+        );
+        assert!(
+            cache
+                .get(RuleAction::Proxy, &key, t0 + Duration::from_secs(10))
+                .is_none()
+        );
     }
 
     #[cfg(any())]
@@ -1805,13 +1872,15 @@ mod tests {
             assert_eq!(&req[4..8], &[1, 1, 1, 1]);
             assert_eq!(&req[8..10], &53u16.to_be_bytes());
             // BND.ADDR = 0.0.0.0 (как у Mihomo) — клиент обязан корректно это принять.
-            s.write_all(&[0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0]).unwrap();
+            s.write_all(&[0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+                .unwrap();
             let mut len = [0u8; 2];
             s.read_exact(&mut len).unwrap();
             let mut q = vec![0u8; u16::from_be_bytes(len) as usize];
             s.read_exact(&mut q).unwrap();
             assert_eq!(q, expected_query);
-            s.write_all(&(dns_answer.len() as u16).to_be_bytes()).unwrap();
+            s.write_all(&(dns_answer.len() as u16).to_be_bytes())
+                .unwrap();
             s.write_all(&dns_answer).unwrap();
         });
         (port, handle)
@@ -1837,8 +1906,9 @@ mod tests {
         let answer = upstream.to_vec().unwrap();
 
         let (port, handle) = spawn_mock_socks5(raw.clone(), answer.clone());
-        let got = resolve_via_socks5_tcp(port, SocketAddrV4::new(Ipv4Addr::new(1, 1, 1, 1), 53), &raw)
-            .expect("DNS-over-TCP via mock SOCKS5");
+        let got =
+            resolve_via_socks5_tcp(port, SocketAddrV4::new(Ipv4Addr::new(1, 1, 1, 1), 53), &raw)
+                .expect("DNS-over-TCP via mock SOCKS5");
         assert_eq!(got, answer);
         handle.join().unwrap();
     }
@@ -1854,7 +1924,8 @@ mod tests {
             s.write_all(&[0x05, 0x00]).unwrap();
             let mut req = [0u8; 10];
             s.read_exact(&mut req).unwrap();
-            s.write_all(&[0x05, 0x05, 0x00, 0x01, 0, 0, 0, 0, 0, 0]).unwrap();
+            s.write_all(&[0x05, 0x05, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+                .unwrap();
         });
         let err = resolve_via_socks5_tcp(
             port,

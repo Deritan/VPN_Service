@@ -4,7 +4,7 @@ use proxy_common::DEFAULT_PIPE_NAME;
 use std::process::{Child, Command};
 use tray_icon::TrayIconBuilder;
 use windows::Win32::UI::WindowsAndMessaging::{
-    DispatchMessageW, MSG, PeekMessageW, PM_REMOVE, TranslateMessage,
+    DispatchMessageW, MSG, PM_REMOVE, PeekMessageW, TranslateMessage,
 };
 
 use crate::pipe_client::PipeClient;

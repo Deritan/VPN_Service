@@ -83,10 +83,7 @@ impl MihomoManager {
     }
 
     pub fn snapshot(&self) -> MihomoSnapshot {
-        self.state
-            .lock()
-            .map(|g| g.clone())
-            .unwrap_or_default()
+        self.state.lock().map(|g| g.clone()).unwrap_or_default()
     }
 
     pub fn request_restart(&self) {
@@ -115,7 +112,10 @@ impl MihomoManager {
     }
 
     fn ensure_job_object(&self) -> Result<()> {
-        let mut job_guard = self.job.lock().map_err(|_| anyhow::anyhow!("Job lock poisoned"))?;
+        let mut job_guard = self
+            .job
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Job lock poisoned"))?;
         if job_guard.is_some() {
             return Ok(());
         }
@@ -138,7 +138,10 @@ impl MihomoManager {
     }
 
     fn assign_to_job(&self, child: &Child) -> Result<()> {
-        let job_guard = self.job.lock().map_err(|_| anyhow::anyhow!("Job lock poisoned"))?;
+        let job_guard = self
+            .job
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Job lock poisoned"))?;
         let job = job_guard
             .as_ref()
             .context("Job Object не инициализирован")?;
@@ -152,7 +155,10 @@ impl MihomoManager {
 
 pub fn validate_mihomo_yaml(config_path: &Path) -> Result<u16> {
     if !config_path.exists() {
-        bail!("Файл конфигурации mihomo не найден: {}", config_path.display());
+        bail!(
+            "Файл конфигурации mihomo не найден: {}",
+            config_path.display()
+        );
     }
 
     let raw = std::fs::read_to_string(config_path)
@@ -345,11 +351,7 @@ mod tests {
     fn reject_tun_in_mihomo_yaml() {
         let dir = std::env::temp_dir();
         let path = dir.join("test_mihomo_tun.yaml");
-        std::fs::write(
-            &path,
-            "socks-port: 10808\ntun:\n  enable: true\n",
-        )
-        .unwrap();
+        std::fs::write(&path, "socks-port: 10808\ntun:\n  enable: true\n").unwrap();
         let res = validate_mihomo_yaml(&path);
         let _ = std::fs::remove_file(&path);
         assert!(res.is_err());
@@ -359,11 +361,7 @@ mod tests {
     fn accept_valid_socks_mihomo_yaml() {
         let dir = std::env::temp_dir();
         let path = dir.join("test_mihomo_ok.yaml");
-        std::fs::write(
-            &path,
-            "mixed-port: 10809\nbind-address: 127.0.0.1\n",
-        )
-        .unwrap();
+        std::fs::write(&path, "mixed-port: 10809\nbind-address: 127.0.0.1\n").unwrap();
         let res = validate_mihomo_yaml(&path);
         let _ = std::fs::remove_file(&path);
         assert_eq!(res.unwrap(), 10809);

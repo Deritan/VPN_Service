@@ -46,14 +46,17 @@ fn run_service_inner() -> Result<()> {
     let handler_state = Arc::clone(&state);
 
     let status_handle =
-        service_control_handler::register(SERVICE_NAME, move |control_event| match control_event {
-            ServiceControl::Stop | ServiceControl::Shutdown => {
-                handler_state.shutdown.notify_waiters();
-                ServiceControlHandlerResult::NoError
-            }
-            ServiceControl::Interrogate => ServiceControlHandlerResult::NoError,
-            _ => ServiceControlHandlerResult::NotImplemented,
-        })?;
+        service_control_handler::register(
+            SERVICE_NAME,
+            move |control_event| match control_event {
+                ServiceControl::Stop | ServiceControl::Shutdown => {
+                    handler_state.shutdown.notify_waiters();
+                    ServiceControlHandlerResult::NoError
+                }
+                ServiceControl::Interrogate => ServiceControlHandlerResult::NoError,
+                _ => ServiceControlHandlerResult::NotImplemented,
+            },
+        )?;
 
     status_handle.set_service_status(ServiceStatus {
         service_type: ServiceType::OWN_PROCESS,

@@ -1,15 +1,16 @@
 use dashmap::DashMap;
 use proxy_common::config::{AppConfig, RuleAction, RuleKind};
 use std::collections::HashMap;
-use std::net::Ipv4Addr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{CloseHandle, FILETIME, HANDLE};
 use windows::Win32::NetworkManagement::IpHelper::{
-    GetExtendedTcpTable, GetExtendedUdpTable, MIB_TCPROW_OWNER_PID, MIB_TCPTABLE_OWNER_PID,
+    GetExtendedTcpTable, GetExtendedUdpTable, MIB_TCP6ROW_OWNER_PID, MIB_TCP6TABLE_OWNER_PID,
+    MIB_TCPROW_OWNER_PID, MIB_TCPTABLE_OWNER_PID, MIB_UDP6ROW_OWNER_PID, MIB_UDP6TABLE_OWNER_PID,
     MIB_UDPROW_OWNER_PID, MIB_UDPTABLE_OWNER_PID, TCP_TABLE_OWNER_PID_ALL, UDP_TABLE_OWNER_PID,
 };
-use windows::Win32::Networking::WinSock::AF_INET;
+use windows::Win32::Networking::WinSock::{AF_INET, AF_INET6};
 use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
 };
@@ -54,7 +55,7 @@ impl Drop for HandleGuard {
 }
 
 pub struct ProcessTable {
-    ports: DashMap<(Proto, u16), PortOwner>,
+    ports: DashMap<(Proto, IpAddr, u16), PortOwner>,
     proc_cache: DashMap<u32, (ProcMeta, Instant)>,
 }
 
@@ -72,19 +73,32 @@ impl ProcessTable {
         }
     }
 
-    pub fn lookup_port(&self, proto: Proto, local_port: u16) -> Option<PortOwner> {
-        let mut entry = self.ports.get_mut(&(proto, local_port))?;
-        entry.last_seen = Instant::now();
-        Some(entry.clone())
+    pub fn lookup_port(
+        &self,
+        proto: Proto,
+        local_addr: IpAddr,
+        local_port: u16,
+    ) -> Option<PortOwner> {
+        for addr in port_candidates(proto, local_addr).into_iter().flatten() {
+            if let Some(mut entry) = self.ports.get_mut(&(proto, addr, local_port)) {
+                entry.last_seen = Instant::now();
+                return Some(entry.clone());
+            }
+        }
+        None
     }
 
-    pub fn invalidate_port(&self, proto: Proto, local_port: u16) {
-        self.ports.remove(&(proto, local_port));
+    pub fn invalidate_port(&self, proto: Proto, local_addr: IpAddr, local_port: u16) {
+        for addr in port_candidates(proto, local_addr).into_iter().flatten() {
+            if self.ports.remove(&(proto, addr, local_port)).is_some() {
+                break;
+            }
+        }
     }
 
     pub fn cleanup_stale(&self, tcp_idle: Duration, udp_idle: Duration) {
         let now = Instant::now();
-        self.ports.retain(|(proto, _), v| {
+        self.ports.retain(|(proto, _, _), v| {
             let limit = match proto {
                 Proto::Tcp => tcp_idle,
                 Proto::Udp => udp_idle,
@@ -100,6 +114,7 @@ impl ProcessTable {
     pub fn refresh_and_resolve(
         &self,
         proto: Proto,
+        local_addr: IpAddr,
         local_port: u16,
         config: &AppConfig,
         mihomo_pid: Option<u32>,
@@ -108,26 +123,26 @@ impl ProcessTable {
 
         match proto {
             Proto::Tcp => {
-                for (port, pid) in read_tcp_ports() {
+                for (addr, port, pid) in read_tcp_ports() {
                     if pid == 0 {
                         continue;
                     }
                     let owner = self.classify_pid(pid, &snapshot, config, mihomo_pid);
-                    self.ports.insert((Proto::Tcp, port), owner);
+                    self.ports.insert((Proto::Tcp, addr, port), owner);
                 }
             }
             Proto::Udp => {
-                for (port, pid) in read_udp_ports() {
+                for (addr, port, pid) in read_udp_ports() {
                     if pid == 0 {
                         continue;
                     }
                     let owner = self.classify_pid(pid, &snapshot, config, mihomo_pid);
-                    self.ports.insert((Proto::Udp, port), owner);
+                    self.ports.insert((Proto::Udp, addr, port), owner);
                 }
             }
         }
 
-        self.lookup_port(proto, local_port)
+        self.lookup_port(proto, local_addr, local_port)
     }
 
     pub fn classify_event_pid(
@@ -255,6 +270,18 @@ impl ProcessTable {
         self.proc_cache.insert(pid, (meta.clone(), Instant::now()));
         meta
     }
+}
+
+fn port_candidates(proto: Proto, local_addr: IpAddr) -> [Option<IpAddr>; 3] {
+    let wildcard = match local_addr {
+        IpAddr::V4(_) => IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+        IpAddr::V6(_) => IpAddr::V6(Ipv6Addr::UNSPECIFIED),
+    };
+    [
+        Some(local_addr),
+        Some(wildcard),
+        (proto == Proto::Udp && local_addr.is_ipv4()).then_some(IpAddr::V6(Ipv6Addr::UNSPECIFIED)),
+    ]
 }
 
 fn is_descendant_of(
@@ -405,7 +432,7 @@ fn take_process_snapshot() -> HashMap<u32, (u32, String)> {
     map
 }
 
-fn read_tcp_ports() -> Vec<(u16, u32)> {
+fn read_tcp_ports_v4() -> Vec<(IpAddr, u16, u32)> {
     let mut size: u32 = 0;
     unsafe {
         let _ = GetExtendedTcpTable(
@@ -421,7 +448,7 @@ fn read_tcp_ports() -> Vec<(u16, u32)> {
         return Vec::new();
     }
 
-    let mut buf = vec![0u8; size as usize];
+    let mut buf = vec![0u32; (size as usize).div_ceil(4)];
     let ret = unsafe {
         GetExtendedTcpTable(
             Some(buf.as_mut_ptr() as *mut _),
@@ -443,12 +470,16 @@ fn read_tcp_ports() -> Vec<(u16, u32)> {
     rows.iter()
         .map(|r: &MIB_TCPROW_OWNER_PID| {
             let port = u16::from_be(r.dwLocalPort as u16);
-            (port, r.dwOwningPid)
+            (
+                IpAddr::V4(Ipv4Addr::from(r.dwLocalAddr.to_ne_bytes())),
+                port,
+                r.dwOwningPid,
+            )
         })
         .collect()
 }
 
-fn read_udp_ports() -> Vec<(u16, u32)> {
+fn read_udp_ports_v4() -> Vec<(IpAddr, u16, u32)> {
     let mut size: u32 = 0;
     unsafe {
         let _ = GetExtendedUdpTable(
@@ -464,7 +495,7 @@ fn read_udp_ports() -> Vec<(u16, u32)> {
         return Vec::new();
     }
 
-    let mut buf = vec![0u8; size as usize];
+    let mut buf = vec![0u32; (size as usize).div_ceil(4)];
     let ret = unsafe {
         GetExtendedUdpTable(
             Some(buf.as_mut_ptr() as *mut _),
@@ -486,7 +517,109 @@ fn read_udp_ports() -> Vec<(u16, u32)> {
     rows.iter()
         .map(|r: &MIB_UDPROW_OWNER_PID| {
             let port = u16::from_be(r.dwLocalPort as u16);
-            (port, r.dwOwningPid)
+            (
+                IpAddr::V4(Ipv4Addr::from(r.dwLocalAddr.to_ne_bytes())),
+                port,
+                r.dwOwningPid,
+            )
+        })
+        .collect()
+}
+
+fn read_tcp_ports() -> Vec<(IpAddr, u16, u32)> {
+    let mut rows = read_tcp_ports_v4();
+    rows.extend(read_tcp_ports_v6());
+    rows
+}
+
+fn read_udp_ports() -> Vec<(IpAddr, u16, u32)> {
+    let mut rows = read_udp_ports_v4();
+    rows.extend(read_udp_ports_v6());
+    rows
+}
+
+fn read_tcp_ports_v6() -> Vec<(IpAddr, u16, u32)> {
+    let mut size = 0;
+    unsafe {
+        let _ = GetExtendedTcpTable(
+            None,
+            &mut size,
+            false,
+            AF_INET6.0 as u32,
+            TCP_TABLE_OWNER_PID_ALL,
+            0,
+        );
+    }
+    if size == 0 {
+        return Vec::new();
+    }
+    let mut buf = vec![0u32; (size as usize).div_ceil(4)];
+    let ret = unsafe {
+        GetExtendedTcpTable(
+            Some(buf.as_mut_ptr().cast()),
+            &mut size,
+            false,
+            AF_INET6.0 as u32,
+            TCP_TABLE_OWNER_PID_ALL,
+            0,
+        )
+    };
+    if ret != 0 {
+        return Vec::new();
+    }
+    let table = unsafe { &*(buf.as_ptr().cast::<MIB_TCP6TABLE_OWNER_PID>()) };
+    let rows =
+        unsafe { std::slice::from_raw_parts(table.table.as_ptr(), table.dwNumEntries as usize) };
+    rows.iter()
+        .map(|r: &MIB_TCP6ROW_OWNER_PID| {
+            (
+                IpAddr::V6(Ipv6Addr::from(r.ucLocalAddr)),
+                u16::from_be(r.dwLocalPort as u16),
+                r.dwOwningPid,
+            )
+        })
+        .collect()
+}
+
+fn read_udp_ports_v6() -> Vec<(IpAddr, u16, u32)> {
+    let mut size = 0;
+    unsafe {
+        let _ = GetExtendedUdpTable(
+            None,
+            &mut size,
+            false,
+            AF_INET6.0 as u32,
+            UDP_TABLE_OWNER_PID,
+            0,
+        );
+    }
+    if size == 0 {
+        return Vec::new();
+    }
+    let mut buf = vec![0u32; (size as usize).div_ceil(4)];
+    let ret = unsafe {
+        GetExtendedUdpTable(
+            Some(buf.as_mut_ptr().cast()),
+            &mut size,
+            false,
+            AF_INET6.0 as u32,
+            UDP_TABLE_OWNER_PID,
+            0,
+        )
+    };
+    if ret != 0 {
+        return Vec::new();
+    }
+    let table = unsafe { &*(buf.as_ptr().cast::<MIB_UDP6TABLE_OWNER_PID>()) };
+    let rows =
+        unsafe { std::slice::from_raw_parts(table.table.as_ptr(), table.dwNumEntries as usize) };
+    rows.iter()
+        .map(|r: &MIB_UDP6ROW_OWNER_PID| {
+            (
+                IpAddr::V6(Ipv6Addr::from(r.ucLocalAddr)),
+                u16::from_be(r.dwLocalPort as u16),
+                r.dwOwningPid,
+            )
         })
         .collect()
 }
@@ -513,6 +646,61 @@ mod tests {
             action: RuleAction::Proxy,
         }];
         cfg
+    }
+
+    fn owner(pid: u32) -> PortOwner {
+        PortOwner {
+            pid,
+            exe_name: String::new(),
+            action: RuleAction::Direct,
+            is_mihomo: false,
+            last_seen: Instant::now(),
+        }
+    }
+
+    #[test]
+    fn address_lookup_and_udp_fallback_priority() {
+        let table = ProcessTable::new();
+        let ip: IpAddr = "192.0.2.1".parse().unwrap();
+        let other: IpAddr = "192.0.2.2".parse().unwrap();
+        let v4_any = IpAddr::V4(Ipv4Addr::UNSPECIFIED);
+        let v6_any = IpAddr::V6(Ipv6Addr::UNSPECIFIED);
+        table.ports.insert((Proto::Udp, v6_any, 53), owner(1));
+        assert_eq!(table.lookup_port(Proto::Udp, ip, 53).unwrap().pid, 1);
+        table.ports.insert((Proto::Udp, v4_any, 53), owner(2));
+        table.ports.insert((Proto::Udp, ip, 53), owner(3));
+        assert_eq!(table.lookup_port(Proto::Udp, ip, 53).unwrap().pid, 3);
+        assert_eq!(table.lookup_port(Proto::Udp, other, 53).unwrap().pid, 2);
+        assert!(table.lookup_port(Proto::Tcp, ip, 53).is_none());
+        table.ports.insert((Proto::Tcp, other, 53), owner(4));
+        assert!(table.lookup_port(Proto::Tcp, ip, 53).is_none());
+        table.invalidate_port(Proto::Udp, ip, 53);
+        assert_eq!(table.lookup_port(Proto::Udp, ip, 53).unwrap().pid, 2);
+        assert!(
+            table
+                .lookup_port(Proto::Udp, "2001:db8::1".parse().unwrap(), 53)
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn tcp_wildcard_lookup_and_invalidation() {
+        let table = ProcessTable::new();
+        let ip: IpAddr = "192.0.2.1".parse().unwrap();
+        let v4_any = IpAddr::V4(Ipv4Addr::UNSPECIFIED);
+        let v6: IpAddr = "2001:db8::1".parse().unwrap();
+        let v6_any = IpAddr::V6(Ipv6Addr::UNSPECIFIED);
+        table.ports.insert((Proto::Tcp, v4_any, 80), owner(1));
+        table.ports.insert((Proto::Tcp, v6_any, 80), owner(2));
+        assert_eq!(table.lookup_port(Proto::Tcp, ip, 80).unwrap().pid, 1);
+        assert_eq!(table.lookup_port(Proto::Tcp, v6, 80).unwrap().pid, 2);
+        table.ports.insert((Proto::Tcp, ip, 80), owner(3));
+        table.invalidate_port(Proto::Tcp, ip, 80);
+        assert_eq!(table.lookup_port(Proto::Tcp, ip, 80).unwrap().pid, 1);
+        table.invalidate_port(Proto::Tcp, ip, 80);
+        assert!(table.lookup_port(Proto::Tcp, ip, 80).is_none());
+        table.invalidate_port(Proto::Tcp, v6, 80);
+        assert!(table.lookup_port(Proto::Tcp, v6, 80).is_none());
     }
 
     #[test]
