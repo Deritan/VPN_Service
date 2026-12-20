@@ -207,8 +207,15 @@ struct ProxyUiApp {
     replies: Receiver<Reply>,
     tab: Tab,
     status: Option<ServiceStatus>,
+    connection_error: Option<String>,
+    rules_error: Option<String>,
+    processes_error: Option<String>,
+    adapters_error: Option<String>,
+    logs_error: Option<String>,
     error: Option<String>,
     rules: Option<RulesConfig>,
+    rules_baseline: Option<RulesConfig>,
+    rules_submitted: Option<RulesConfig>,
     processes: Vec<RunningProcess>,
     process_filter: String,
     logs: Vec<LogEntry>,
@@ -222,6 +229,7 @@ struct ProxyUiApp {
     applying: bool,
     adapters: Option<Vec<AdapterInfo>>,
     adapters_dirty: bool,
+    show_hidden_adapters: bool,
     adapters_loading: bool,
     adapters_applying: bool,
     system_status: Option<WindowsServiceStatus>,
@@ -240,17 +248,21 @@ impl ProxyUiApp {
         let (commands, rx) = mpsc::channel();
         let (tx, replies) = mpsc::channel();
         std::thread::spawn(move || worker(pipe_name, rx, tx));
-        let _ = commands.send(Command::Rules);
-        let _ = commands.send(Command::Processes);
-        let _ = commands.send(Command::Adapters);
         let _ = commands.send(Command::SystemSettings);
         Self {
             commands,
             replies,
             tab: Tab::Applications,
             status: None,
+            connection_error: None,
+            rules_error: None,
+            processes_error: None,
+            adapters_error: None,
+            logs_error: None,
             error: None,
             rules: None,
+            rules_baseline: None,
+            rules_submitted: None,
             processes: Vec::new(),
             process_filter: String::new(),
             logs: Vec::new(),
@@ -264,7 +276,8 @@ impl ProxyUiApp {
             applying: false,
             adapters: None,
             adapters_dirty: false,
-            adapters_loading: true,
+            show_hidden_adapters: false,
+            adapters_loading: false,
             adapters_applying: false,
             system_status: None,
             autostart: None,
@@ -281,18 +294,44 @@ impl ProxyUiApp {
     fn send(&self, command: Command) {
         let _ = self.commands.send(command);
     }
+    fn open_settings(&mut self) {
+        self.tab = Tab::Settings;
+        if !self.adapters_dirty && !self.adapters_loading && !self.adapters_applying {
+            self.adapters_loading = true;
+            self.send(Command::Adapters);
+        }
+        if !self.system_busy {
+            self.system_busy = true;
+            self.send(Command::SystemSettings);
+        }
+    }
     fn receive(&mut self) {
         while let Ok(reply) = self.replies.try_recv() {
             match reply {
-                Reply::Status(Ok(status)) => self.status = Some(status),
+                Reply::Status(Ok(status)) => {
+                    let reconnected = self.status.is_none();
+                    self.status = Some(status);
+                    self.connection_error = None;
+                    if reconnected {
+                        self.rules_error = None;
+                        self.processes_error = None;
+                        self.adapters_error = None;
+                        self.logs_error = None;
+                        self.send(Command::Rules);
+                        self.send(Command::Processes);
+                        self.adapters_loading = true;
+                        self.send(Command::Adapters);
+                    }
+                }
                 Reply::Status(Err(e)) => {
                     self.status = None;
-                    self.error = Some(e);
+                    self.connection_error = Some(e);
                 }
                 Reply::Logs(result) => {
                     self.polling = false;
                     match result {
                         Ok(entries) => {
+                            self.logs_error = None;
                             if let Some(last) = entries.last() {
                                 self.last_seq = last.seq;
                             }
@@ -301,31 +340,45 @@ impl ProxyUiApp {
                                 self.logs.drain(..self.logs.len() - 1000);
                             }
                         }
-                        Err(e) => self.error = Some(e),
+                        Err(e) => self.logs_error = Some(e),
                     }
                 }
                 Reply::Rules(Ok(rules)) => {
-                    if self.rules.is_none() {
-                        self.rules = Some(rules);
+                    self.rules_error = None;
+                    if !rules_dirty(self.rules.as_ref(), self.rules_baseline.as_ref()) && !self.applying {
+                        self.rules = Some(rules.clone());
+                        self.rules_baseline = Some(rules);
                     }
                 }
-                Reply::Processes(Ok(processes)) => self.processes = processes,
+                Reply::Processes(Ok(processes)) => {
+                    self.processes_error = None;
+                    self.processes = processes;
+                }
                 Reply::Updated(result) => {
                     self.applying = false;
                     match result {
                         Ok(()) => {
                             self.error = None;
+                            self.rules_baseline = self.rules_submitted.take();
                             self.send(Command::Processes);
                         }
-                        Err(e) => self.error = Some(e),
+                        Err(e) => {
+                            self.rules_submitted = None;
+                            self.error = Some(e);
+                        }
                     }
                 }
                 Reply::Adapters(result) => {
                     self.adapters_loading = false;
                     match result {
-                        Ok(adapters) if !self.adapters_dirty => self.adapters = Some(adapters),
-                        Ok(_) => {}
-                        Err(e) => self.error = Some(e),
+                        Ok(mut adapters) => {
+                            self.adapters_error = None;
+                            if !self.adapters_dirty && !self.adapters_applying {
+                                sort_adapters(&mut adapters);
+                                self.adapters = Some(adapters);
+                            }
+                        }
+                        Err(e) => self.adapters_error = Some(e),
                     }
                 }
                 Reply::AdaptersUpdated(result) => {
@@ -379,12 +432,53 @@ impl ProxyUiApp {
                     self.system_refresh_at = Some(Instant::now() + Duration::from_secs(2));
                 }
                 Reply::Action(Ok(())) => self.error = None,
-                Reply::Rules(Err(e)) | Reply::Processes(Err(e)) | Reply::Action(Err(e)) => {
-                    self.error = Some(e)
-                }
+                Reply::Rules(Err(e)) => self.rules_error = Some(e),
+                Reply::Processes(Err(e)) => self.processes_error = Some(e),
+                Reply::Action(Err(e)) => self.error = Some(e),
             }
         }
     }
+}
+
+fn unique_errors<const N: usize>(errors: [&Option<String>; N]) -> Vec<&str> {
+    let mut unique = Vec::new();
+    for error in errors.into_iter().flatten() {
+        if !unique.contains(&error.as_str()) {
+            unique.push(error.as_str());
+        }
+    }
+    unique
+}
+
+fn rules_dirty(current: Option<&RulesConfig>, baseline: Option<&RulesConfig>) -> bool {
+    match (current, baseline) {
+        (Some(current), Some(baseline)) => current.inherit_children != baseline.inherit_children || current.entries != baseline.entries,
+        (None, _) => false,
+        (Some(_), None) => true,
+    }
+}
+
+fn adapter_visible(adapter: &AdapterInfo) -> bool {
+    !adapter.friendly_name.trim().is_empty() || !adapter.description.trim().is_empty() || adapter.is_selected
+}
+
+fn sort_adapters(adapters: &mut [AdapterInfo]) {
+    adapters.sort_by_cached_key(|adapter| (!adapter.is_up, adapter.friendly_name.to_lowercase(), adapter.description.to_lowercase(), adapter.device_name.to_lowercase()));
+}
+
+fn notice(ui: &mut egui::Ui, text: impl Into<String>, warning: bool) {
+    let (background, border, foreground) = match (warning, ui.visuals().dark_mode) {
+        (true, false) => ((255, 248, 220), (214, 162, 30), (122, 74, 0)),
+        (true, true) => ((66, 52, 18), (180, 138, 30), (255, 224, 130)),
+        (false, false) => ((255, 235, 238), (190, 55, 65), (130, 20, 30)),
+        (false, true) => ((67, 28, 34), (190, 80, 90), (255, 205, 210)),
+    };
+    let color = |(r, g, b)| egui::Color32::from_rgb(r, g, b);
+    let foreground = color(foreground);
+    egui::Frame::default().fill(color(background)).stroke(egui::Stroke::new(1.0, color(border))).inner_margin(egui::Margin::same(8)).show(ui, |ui| {
+        ui.set_min_width(ui.available_width());
+        ui.add(egui::Label::new(egui::RichText::new(text.into()).color(foreground)).wrap());
+    });
 }
 
 fn process_rule(process: &RunningProcess) -> (RuleKind, String) {
@@ -433,6 +527,48 @@ fn set_process_rule(rules: &mut RulesConfig, process: &RunningProcess, selected:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn adapter_order_and_visibility_keep_selected_unnamed() {
+        let adapter = |name: &str, description: &str, up, selected| AdapterInfo {
+            device_name: name.into(), friendly_name: name.into(), description: description.into(), is_up: up, is_selected: selected,
+        };
+        let mut adapters = vec![adapter("z", "", false, false), adapter("b", "", true, false), adapter("a", "", true, false), adapter("", "", false, true), adapter("", "described", false, false), adapter("", "", false, false)];
+        sort_adapters(&mut adapters);
+        assert_eq!(adapters[0].friendly_name, "a");
+        assert_eq!(adapters[1].friendly_name, "b");
+        assert!(adapter_visible(&adapters.iter().find(|a| a.is_selected).unwrap()));
+        assert!(adapters.iter().any(|a| a.description == "described" && adapter_visible(a)));
+        assert!(adapters.iter().any(|a| a.friendly_name.is_empty() && a.description.is_empty() && !adapter_visible(a)));
+    }
+
+    #[test]
+    fn reconnect_refreshes_without_overwriting_edits() {
+        let mut app = ProxyUiApp::new("unused-test-pipe".into());
+        let (commands, rx) = mpsc::channel();
+        let (tx, replies) = mpsc::channel();
+        app.commands = commands;
+        app.replies = replies;
+        app.rules_baseline = Some(RulesConfig::default());
+        let mut edited = RulesConfig::default();
+        edited.inherit_children = false;
+        app.rules = Some(edited);
+        app.adapters_dirty = true;
+        tx.send(Reply::Status(Err("offline".into()))).unwrap();
+        tx.send(Reply::Rules(Err("offline".into()))).unwrap();
+        tx.send(Reply::Adapters(Err("offline".into()))).unwrap();
+        app.receive();
+        assert_eq!(unique_errors([&app.connection_error, &app.rules_error, &app.adapters_error]), vec!["offline"]);
+        tx.send(Reply::Status(Ok(ServiceStatus::default()))).unwrap();
+        app.receive();
+        assert!(unique_errors([&app.connection_error, &app.rules_error, &app.adapters_error]).is_empty());
+        assert!(matches!(rx.try_recv(), Ok(Command::Rules)));
+        assert!(matches!(rx.try_recv(), Ok(Command::Processes)));
+        assert!(matches!(rx.try_recv(), Ok(Command::Adapters)));
+        tx.send(Reply::Rules(Ok(RulesConfig::default()))).unwrap();
+        app.receive();
+        assert!(!app.rules.as_ref().unwrap().inherit_children);
+    }
 
     #[test]
     fn adapter_update_payload_preserves_device_names_and_auto_mode() {
@@ -533,8 +669,7 @@ impl eframe::App for ProxyUiApp {
         }
         ui.ctx().request_repaint_after(Duration::from_millis(200));
         egui::CentralPanel::default().show(ui, |ui| {
-            if self.tab == Tab::Settings {
-            if let Some(status) = &self.status {
+            if let Some(status) = self.status.clone() {
                 ui.horizontal_wrapped(|ui| {
                     let mut enabled = status.enabled;
                     if ui.checkbox(&mut enabled, "Прокси включён").changed() {
@@ -557,38 +692,32 @@ impl eframe::App for ProxyUiApp {
                     if ui.button("Перезапустить Mihomo").clicked() {
                         self.send(Command::Restart);
                     }
+                    if ui.button("Настройки").clicked() {
+                        self.open_settings();
+                    }
                 });
                 if let Some(e) = &status.last_error {
-                    ui.colored_label(egui::Color32::YELLOW, e);
+                    notice(ui, e.clone(), false);
                 }
                 if let Some(e) = &status.auto_doh_warning {
-                    egui::Frame::default()
-                        .fill(egui::Color32::from_rgb(255, 225, 0))
-                        .inner_margin(egui::Margin::same(8))
-                        .show(ui, |ui| {
-                            ui.set_min_width(ui.available_width());
-                            ui.label(egui::RichText::new(e).color(egui::Color32::BLACK));
-                        });
+                    notice(ui, e.clone(), true);
                 }
             } else {
-                ui.label("Нет связи со службой");
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("Служба не запущена");
+                    if ui.button("Настройки").clicked() {
+                        self.open_settings();
+                    }
+                });
             }
-            }
-            if let Some(error) = &self.error {
-                ui.colored_label(egui::Color32::LIGHT_RED, error);
+            for error in unique_errors([&self.connection_error, &self.error, &self.rules_error, &self.processes_error, &self.adapters_error, &self.logs_error]) {
+                notice(ui, error.to_owned(), false);
             }
             ui.separator();
             ui.horizontal(|ui| {
                 ui.selectable_value(&mut self.tab, Tab::Applications, "Приложения (Whitelist)");
                 if ui.selectable_value(&mut self.tab, Tab::Settings, "Настройки").clicked() {
-                    if !self.adapters_dirty && !self.adapters_loading && !self.adapters_applying {
-                        self.adapters_loading = true;
-                        self.send(Command::Adapters);
-                    }
-                    if !self.system_busy {
-                        self.system_busy = true;
-                        self.send(Command::SystemSettings);
-                    }
+                    self.open_settings();
                 }
                 ui.selectable_value(&mut self.tab, Tab::Logs, "Логи");
             });
@@ -694,6 +823,7 @@ impl eframe::App for ProxyUiApp {
                         let updated = save.then(|| rules.clone());
                         if let Some(rules) = updated {
                             self.applying = true;
+                            self.rules_submitted = Some(rules.clone());
                             self.send(Command::Update(rules));
                         }
                     } else if ui.button("Загрузить правила").clicked() {
@@ -718,9 +848,9 @@ impl eframe::App for ProxyUiApp {
                             (None, _) => "Неизвестен",
                         };
                         ui.label(format!("Режим: {mode}"));
-                        if let Some(message) = &self.system_message { ui.label(message); }
+                        if let Some(message) = &self.system_message { ui.add(egui::Label::new(message).wrap()); }
                         if let Some(error) = &self.system_status_error {
-                            ui.colored_label(egui::Color32::LIGHT_RED, format!("Ошибка состояния службы: {error}"));
+                            notice(ui, format!("Ошибка состояния службы: {error}"), false);
                         }
                         ui.horizontal_wrapped(|ui| {
                             for (label, args, enabled) in [
@@ -745,7 +875,7 @@ impl eframe::App for ProxyUiApp {
                             }
                         });
                         if self.confirm_install {
-                            ui.colored_label(egui::Color32::YELLOW, "Обнаружено подключение к запущенному экземпляру. Закройте окно portable proxy-service перед установкой службы, чтобы избежать конфликта портов Mihomo.");
+                            notice(ui, "Обнаружено подключение к запущенному экземпляру. Закройте окно portable proxy-service перед установкой службы, чтобы избежать конфликта портов Mihomo.", true);
                             ui.checkbox(&mut self.install_acknowledged, "Я закрыл окно portable proxy-service и понимаю риск конфликта портов");
                             ui.horizontal(|ui| {
                                 if ui.add_enabled(self.install_acknowledged, egui::Button::new("Подтвердить установку службы")).clicked() {
@@ -766,17 +896,22 @@ impl eframe::App for ProxyUiApp {
                             }
                         }
                         if let Some(error) = &self.autostart_error {
-                            ui.colored_label(egui::Color32::LIGHT_RED, format!("Ошибка автозапуска: {error}"));
+                            notice(ui, format!("Ошибка автозапуска: {error}"), false);
                         }
                         ui.separator();
                         ui.heading("Сетевые адаптеры");
-                        ui.label("Пустой выбор означает автоматический режим. Если отмечены все адаптеры, текущий режим определить невозможно: это может быть автоматический режим или явный выбор всех. Сохранение заменит список, включая отсутствующие в перечне адаптеры.");
+                        notice(ui, "Пустой выбор означает автоматический режим. Если отмечены все адаптеры, текущий режим определить невозможно: это может быть автоматический режим или явный выбор всех. Сохранение заменит список, включая отсутствующие в перечне адаптеры.", true);
+                        ui.checkbox(&mut self.show_hidden_adapters, "Показать скрытые/служебные адаптеры");
                         if self.adapters_loading { ui.label("Загрузка адаптеров…"); }
-                        if let Some(message) = &self.adapter_message { ui.label(message); }
+                        if let Some(message) = &self.adapter_message {
+                            if message.starts_with("Ошибка") { notice(ui, message.clone(), false); } else { ui.label(message); }
+                        }
                         if let Some(adapters) = &mut self.adapters {
                             ui.add_enabled_ui(!self.adapters_loading && !self.adapters_applying, |ui| {
-                                for adapter in adapters.iter_mut() {
-                                    let label = format!("{} — {} — {}", adapter.friendly_name, adapter.description, if adapter.is_up { "Подключён" } else { "Отключён" });
+                                for adapter in adapters.iter_mut().filter(|adapter| self.show_hidden_adapters || adapter_visible(adapter)) {
+                                    let name = if !adapter.friendly_name.trim().is_empty() { &adapter.friendly_name } else if !adapter.description.trim().is_empty() { &adapter.description } else { &adapter.device_name };
+                                    let description = if !adapter.friendly_name.trim().is_empty() && !adapter.description.trim().is_empty() { format!(" — {}", adapter.description) } else { String::new() };
+                                    let label = format!("{}{} — {}", name, description, if adapter.is_up { "Подключён" } else { "Отключён" });
                                     if ui.checkbox(&mut adapter.is_selected, label).on_hover_text(&adapter.device_name).changed() {
                                         self.adapters_dirty = true;
                                         self.adapter_message = None;

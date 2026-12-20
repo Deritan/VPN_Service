@@ -1,4 +1,7 @@
 target/
-
+dist/
+drivers/
 mihomo/
 config.toml
+*.zip
+*.msi

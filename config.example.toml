@@ -2,11 +2,13 @@
 
 enabled = true
 pipe_name = '\\.\pipe\VpnServiceControl'
+adapters = []
 
 [mihomo]
-exe_path = "C:\\Program Files\\Mihomo\\mihomo.exe"
-config_path = "C:\\Program Files\\Mihomo\\config.yaml"
-working_dir = "C:\\Program Files\\Mihomo"
+# Relative paths are resolved from the directory containing config.toml.
+exe_path = 'mihomo\mihomo.exe'
+config_path = 'mihomo\config.yaml'
+working_dir = 'mihomo'
 auto_restart = true
 restart_backoff_ms = 1000
 max_restart_backoff_ms = 30000
@@ -16,7 +18,7 @@ inherit_children = true
 # Примеры правил:
 # [[rules.entries]]
 # kind = "exe_name" # exe_name | exe_path | folder
-# pattern = "chrome.exe"
+# pattern = "Discord.exe"
 # action = "proxy"  # proxy | direct
 entries = []
 

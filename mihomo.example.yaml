@@ -1,0 +1,20 @@
+mixed-port: 7890
+socks-port: 7891
+allow-lan: false
+bind-address: "127.0.0.1"
+mode: direct
+log-level: info
+ipv6: false
+tun: { enable: false }
+
+# Optional local controller; protect access before enabling it:
+# external-controller: "127.0.0.1:9090"
+
+# Replace placeholders with your own proxy settings and change mode to rule.
+# proxies:
+#   - name: my-proxy
+#     type: socks5
+#     server: YOUR_PROXY_HOST
+#     port: YOUR_PROXY_PORT
+# rules:
+#   - MATCH,my-proxy
