@@ -144,8 +144,12 @@ fn process_request(req: IpcRequest, state: &AppState) -> IpcResponse {
             }
             match AppConfig::load(&state.config_path) {
                 Ok(new_cfg) => {
-                    state.enabled.store(new_cfg.enabled, Ordering::Relaxed);
+                    let enabled = new_cfg.enabled;
                     state.config.store(Arc::new(new_cfg));
+                    state.enabled.store(enabled, Ordering::Relaxed);
+                    if let Some(ctrl) = state.interceptor.get() {
+                        ctrl.set_enabled(enabled);
+                    }
                     state.refresh_auto_doh_warning();
                     state.log(
                         LogLevel::Info,

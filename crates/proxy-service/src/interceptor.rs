@@ -1,4 +1,5 @@
 use anyhow::{Context, Result};
+use arc_swap::ArcSwapOption;
 use crossbeam_channel::{Receiver, Sender, bounded};
 use dashmap::DashMap;
 use etherparse::{NetSlice, SlicedPacket, TransportSlice};
@@ -11,7 +12,7 @@ use proxy_common::logging::{LogCategory, LogLevel};
 use std::collections::HashSet;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
@@ -28,6 +29,7 @@ use windows::Win32::System::Threading::{
 use crate::AppState;
 use crate::dns;
 use crate::process_table::{PortOwner, Proto, is_bypass_ipv4};
+use crate::stack::{EthernetFrame, FrameMeta, InboundTcpPacket, TcpProxyRuntime};
 
 const BATCH_SIZE: usize = 128;
 const IF_TYPE_SOFTWARE_LOOPBACK: u32 = 24;
@@ -53,6 +55,7 @@ struct PendingPacket {
     remote_ip: IpAddr,
     remote_port: u16,
     on_send: bool,
+    generation: u64,
 }
 
 pub struct InterceptorController {
@@ -60,10 +63,13 @@ pub struct InterceptorController {
     stop_event: usize,
     mode_event: usize,
     threads: std::sync::Mutex<Vec<JoinHandle<()>>>,
+    generation: AtomicU64,
+    dispatch_lock: std::sync::Mutex<()>,
 }
 
 impl InterceptorController {
     pub fn start(state: Arc<AppState>) -> Result<Arc<Self>> {
+        let runtime_handle = tokio::runtime::Handle::try_current().context("Tokio runtime unavailable")?;
         let stop_ev = unsafe { CreateEventW(None, true, false, None)? };
         let mode_ev = unsafe { CreateEventW(None, false, false, None)? };
 
@@ -72,12 +78,15 @@ impl InterceptorController {
             stop_event: stop_ev.0 as usize,
             mode_event: mode_ev.0 as usize,
             threads: std::sync::Mutex::new(Vec::new()),
+            generation: AtomicU64::new(0),
+            dispatch_lock: std::sync::Mutex::new(()),
         });
 
         let ndis = Arc::new(SharedNdisapi(Ndisapi::new("NDISRD").context(
             "Не удалось открыть драйвер NDISRD (ndisrd.sys не установлен или не запущен)",
         )?));
 
+        let tcp_sender = Arc::new(ArcSwapOption::<Sender<InboundTcpPacket>>::empty());
         let (pending_tx, pending_rx) = bounded::<PendingPacket>(2048);
         let (dns_tx, dns_rx) = bounded::<(PendingPacket, Option<PortOwner>)>(512);
         let dns_state = Arc::clone(&state);
@@ -92,6 +101,8 @@ impl InterceptorController {
         let worker_state = Arc::clone(&state);
         let worker_ndis = Arc::clone(&ndis);
         let worker_throttle = Arc::clone(&log_throttle);
+        let worker_ctrl = Arc::clone(&ctrl);
+        let worker_tcp = Arc::clone(&tcp_sender);
         let worker_handle = std::thread::Builder::new()
             .name("port-resolver".into())
             .spawn(move || {
@@ -101,6 +112,8 @@ impl InterceptorController {
                     pending_rx,
                     worker_throttle,
                     dns_tx,
+                    worker_ctrl,
+                    worker_tcp,
                 );
             })?;
 
@@ -117,6 +130,8 @@ impl InterceptorController {
                     main_ndis,
                     pending_tx,
                     main_throttle,
+                    runtime_handle,
+                    tcp_sender,
                 ) {
                     main_state.log(
                         LogLevel::Error,
@@ -139,13 +154,17 @@ impl InterceptorController {
     }
 
     pub fn set_enabled(&self, enabled: bool) {
-        self.enabled.store(enabled, Ordering::Relaxed);
+        let _guard = self.dispatch_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if self.enabled.swap(enabled, Ordering::SeqCst) != enabled {
+            self.generation.fetch_add(1, Ordering::SeqCst);
+        }
         unsafe {
             let _ = SetEvent(HANDLE(self.mode_event as _));
         }
     }
 
     pub fn stop(&self) {
+        self.set_enabled(false);
         unsafe {
             let _ = SetEvent(HANDLE(self.stop_event as _));
         }
@@ -358,7 +377,10 @@ fn run_ndisapi_loop(
     ndis: Arc<SharedNdisapi>,
     pending_tx: Sender<PendingPacket>,
     log_throttle: Arc<DashMap<(u32, IpAddr, u16), Instant>>,
+    runtime_handle: tokio::runtime::Handle,
+    tcp_sender: Arc<ArcSwapOption<Sender<InboundTcpPacket>>>,
 ) -> Result<()> {
+    let mut tcp_runtime: Option<TcpProxyRuntime> = None;
     let adapters = select_active_adapters(&ndis, &state)?;
     let mut guard = AdaptersGuard {
         ndis: Arc::clone(&ndis),
@@ -366,8 +388,9 @@ fn run_ndisapi_loop(
         active_mode: false,
     };
 
-    let initial_enabled = ctrl.enabled.load(Ordering::Relaxed);
-    guard.set_tunnel_mode(initial_enabled, &state);
+    let socks_state = Arc::clone(&state);
+    let socks_port = Arc::new(move || socks_state.mihomo.snapshot().socks_port);
+    let mut runtime_generation = None;
 
     let stop_handle = HANDLE(ctrl.stop_event as _);
     let mode_handle = HANDLE(ctrl.mode_event as _);
@@ -386,6 +409,34 @@ fn run_ndisapi_loop(
         }
 
         let enabled_now = ctrl.enabled.load(Ordering::Relaxed);
+        let generation = ctrl.generation.load(Ordering::SeqCst);
+        if runtime_generation.is_some_and(|g| g != generation) || !enabled_now {
+            tcp_sender.store(None);
+            if let Some(mut runtime) = tcp_runtime.take() {
+                runtime.stop();
+            }
+            runtime_generation = None;
+        }
+        if enabled_now && tcp_runtime.is_none() {
+            let output_ndis = Arc::clone(&ndis);
+            let output_ctrl = Arc::clone(&ctrl);
+            let output = Arc::new(move |frame: EthernetFrame| {
+                let _lock = output_ctrl.dispatch_lock.lock().unwrap_or_else(|e| e.into_inner());
+                if output_ctrl.enabled.load(Ordering::SeqCst)
+                    && output_ctrl.generation.load(Ordering::SeqCst) == generation {
+                    inject_frame(&output_ndis, frame.adapter_idx, &frame.bytes, false);
+                }
+            });
+            match TcpProxyRuntime::start(runtime_handle.clone(), socks_port.clone(), output) {
+                Ok(runtime) => {
+                    tcp_sender.store(Some(Arc::new(runtime.sender())));
+                    tcp_runtime = Some(runtime);
+                    runtime_generation = Some(generation);
+                }
+                Err(error) => state.log(LogLevel::Error, LogCategory::Interceptor, None, None, None,
+                    format!("TCP proxy runtime unavailable: {error}")),
+            }
+        }
         guard.set_tunnel_mode(enabled_now, &state);
 
         let mut wait_handles = vec![stop_handle, mode_handle];
@@ -443,6 +494,7 @@ fn run_ndisapi_loop(
                         &pending_tx,
                         ad_handle.0 as usize,
                         &log_throttle,
+                        ctrl.generation.load(Ordering::SeqCst),
                     ) {
                         PacketDecision::PassThrough => {
                             if on_send {
@@ -480,6 +532,10 @@ fn run_ndisapi_loop(
         }
     }
 
+    tcp_sender.store(None);
+    if let Some(mut runtime) = tcp_runtime.take() {
+        runtime.stop();
+    }
     guard.set_tunnel_mode(false, &state);
     Ok(())
 }
@@ -515,8 +571,21 @@ fn classify_packet(
     pending_tx: &Sender<PendingPacket>,
     adapter_handle_raw: usize,
     log_throttle: &DashMap<(u32, IpAddr, u16), Instant>,
+    generation: u64,
 ) -> PacketDecision {
-    let Ok(parsed) = SlicedPacket::from_ethernet(buf.get_data()) else {
+    let data = buf.get_data();
+    let normalized = if on_send && data.len() >= 34 && data[12..14] == [0x08, 0x00]
+        && data[14] >> 4 == 4 && data[16..18] == [0, 0] && data[23] == 6
+    {
+        u16::try_from(data.len() - 14).ok().map(|length| {
+            let mut copy = data.to_vec();
+            copy[16..18].copy_from_slice(&length.to_be_bytes());
+            copy
+        })
+    } else {
+        None
+    };
+    let Ok(parsed) = SlicedPacket::from_ethernet(normalized.as_deref().unwrap_or(data)) else {
         return PacketDecision::PassThrough;
     };
 
@@ -564,6 +633,7 @@ fn classify_packet(
             remote_ip,
             remote_port,
             on_send,
+            generation,
         };
         let _ = pending_tx.try_send(pending);
         return PacketDecision::Deferred;
@@ -584,7 +654,11 @@ fn classify_packet(
         Some(TransportSlice::Udp(udp)) => {
             (Proto::Udp, udp.source_port(), udp.destination_port(), false)
         }
-        _ => return PacketDecision::PassThrough,
+        _ => return if on_send && ipv4.header().protocol().0 == 6 {
+            PacketDecision::Deferred
+        } else {
+            PacketDecision::PassThrough
+        },
     };
 
     let is_dns = proto == Proto::Udp
@@ -605,7 +679,20 @@ fn classify_packet(
 
     let local_ip = IpAddr::V4(if on_send { src_ip } else { dst_ip });
     let remote_ip = IpAddr::V4(remote_ip);
-    if !is_dns && let Some(owner) = state.process_table.lookup_port(proto, local_ip, local_port) {
+    if proto == Proto::Tcp {
+        if !on_send {
+            return PacketDecision::PassThrough;
+        }
+        if let Some(owner) = state.process_table.lookup_port(proto, local_ip, local_port) {
+            if owner.is_mihomo || owner.action == RuleAction::Direct {
+                if tcp_fin_or_rst {
+                    state.process_table.invalidate_port(proto, local_ip, local_port);
+                }
+                return PacketDecision::PassThrough;
+            }
+        }
+    }
+    if proto != Proto::Tcp && !is_dns && let Some(owner) = state.process_table.lookup_port(proto, local_ip, local_port) {
         if tcp_fin_or_rst {
             state
                 .process_table
@@ -615,7 +702,7 @@ fn classify_packet(
         return PacketDecision::PassThrough;
     }
 
-    if tcp_fin_or_rst {
+    if tcp_fin_or_rst && proto != Proto::Tcp {
         return PacketDecision::PassThrough;
     }
 
@@ -628,11 +715,12 @@ fn classify_packet(
         remote_ip,
         remote_port,
         on_send,
+        generation,
     };
 
     if pending_tx.try_send(pending).is_err() {
         // An unclassified DNS query must not escape directly under load.
-        return if is_dns && on_send {
+        return if on_send && (is_dns || proto == Proto::Tcp) {
             PacketDecision::Deferred
         } else {
             PacketDecision::PassThrough
@@ -703,11 +791,12 @@ fn log_if_proxy(
             LogCategory::Interceptor,
             Some(owner.pid),
             Some(owner.exe_name.clone()),
-            Some("PROXY (observe/passthrough)".into()),
-            format!(
-                "{:?} {} ({}) -> {remote_ip}:{remote_port}",
-                proto, owner.exe_name, owner.pid
-            ),
+            Some(if proto == Proto::Tcp { "PROXY" } else { "PROXY (observe/passthrough)" }.into()),
+            if proto == Proto::Tcp {
+                format!("[{}/{}] [TCP] [{remote_ip}:{remote_port}] -> PROXY (socks5)", owner.exe_name, owner.pid)
+            } else {
+                format!("{:?} {} ({}) -> {remote_ip}:{remote_port}", proto, owner.exe_name, owner.pid)
+            },
         );
     }
 }
@@ -718,6 +807,8 @@ fn run_pending_worker(
     pending_rx: Receiver<PendingPacket>,
     log_throttle: Arc<DashMap<(u32, IpAddr, u16), Instant>>,
     dns_tx: Sender<(PendingPacket, Option<PortOwner>)>,
+    ctrl: Arc<InterceptorController>,
+    tcp_sender: Arc<ArcSwapOption<Sender<InboundTcpPacket>>>,
 ) {
     while let Ok(first) = pending_rx.recv() {
         let mut batch = vec![first];
@@ -732,6 +823,9 @@ fn run_pending_worker(
         let mihomo_pid = state.mihomo.snapshot().pid;
 
         for pkt in batch {
+            if !ctrl.enabled.load(Ordering::SeqCst) || ctrl.generation.load(Ordering::SeqCst) != pkt.generation {
+                continue;
+            }
             let owner = if let Some(found) =
                 state
                     .process_table
@@ -776,6 +870,32 @@ fn run_pending_worker(
                 }
             }
 
+            if pkt.proto == Proto::Tcp {
+                let _lock = ctrl.dispatch_lock.lock().unwrap_or_else(|e| e.into_inner());
+                if !ctrl.enabled.load(Ordering::SeqCst) || ctrl.generation.load(Ordering::SeqCst) != pkt.generation {
+                    continue;
+                }
+                match owner.as_ref() {
+                    Some(o) if o.action == RuleAction::Proxy && !o.is_mihomo => {
+                        if SlicedPacket::from_ethernet(&pkt.data).ok().and_then(|p| match p.transport {
+                            Some(TransportSlice::Tcp(tcp)) => Some(tcp.syn() && !tcp.ack()),
+                            _ => None,
+                        }).unwrap_or(false) {
+                            log_if_proxy(o, pkt.proto, pkt.remote_ip, pkt.remote_port, &state, &log_throttle);
+                        }
+                        if pkt.on_send {
+                            if let (Some(sender), Some(packet)) = (tcp_sender.load_full(), tcp_inbound(&pkt)) {
+                                if sender.try_send(packet).is_err() {
+                                    tracing::warn!("TCP proxy queue unavailable; packet dropped");
+                                }
+                            }
+                        }
+                    }
+                    Some(_) => reinject_packet(&ndis, &pkt, &pkt.data, pkt.on_send),
+                    None => { /* Unknown TCP ownership must not leak. */ }
+                }
+                continue;
+            }
             if let Some(o) = &owner {
                 log_if_proxy(
                     o,
@@ -1048,6 +1168,26 @@ mod dns_attribution_tests {
     }
 
     #[test]
+    fn tcp_frame_metadata_and_vlan_rejection() {
+        let mut data = vec![0u8; 34];
+        data[..6].copy_from_slice(&[1, 2, 3, 4, 5, 6]);
+        data[6..12].copy_from_slice(&[7, 8, 9, 10, 11, 12]);
+        data[12..14].copy_from_slice(&[0x08, 0x00]);
+        let mut pkt = PendingPacket {
+            adapter_handle_raw: 123, data, proto: Proto::Tcp, local_port: 1,
+            local_ip: IpAddr::V4(Ipv4Addr::LOCALHOST), remote_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            remote_port: 2, on_send: true, generation: 0,
+        };
+        let inbound = tcp_inbound(&pkt).unwrap();
+        assert_eq!(inbound.meta.adapter_idx, 123);
+        assert_eq!(inbound.meta.source_mac, [7, 8, 9, 10, 11, 12]);
+        assert_eq!(inbound.meta.destination_mac, [1, 2, 3, 4, 5, 6]);
+        assert_eq!(inbound.ipv4_bytes.len(), 20);
+        pkt.data[12..14].copy_from_slice(&[0x81, 0x00]);
+        assert!(tcp_inbound(&pkt).is_none());
+    }
+
+    #[test]
     fn coalescing_selects_proxy_regardless_of_order() {
         for owners in [
             vec![owner(1, RuleAction::Direct), owner(2, RuleAction::Proxy)],
@@ -1060,9 +1200,32 @@ mod dns_attribution_tests {
     }
 }
 
+fn tcp_inbound(pkt: &PendingPacket) -> Option<InboundTcpPacket> {
+    let data = &pkt.data;
+    if data.len() < 14 || data[12..14] != [0x08, 0x00] {
+        return None;
+    }
+    let mut destination_mac = [0; 6];
+    let mut source_mac = [0; 6];
+    destination_mac.copy_from_slice(&data[..6]);
+    source_mac.copy_from_slice(&data[6..12]);
+    Some(InboundTcpPacket {
+        ipv4_bytes: data[14..].to_vec(),
+        meta: FrameMeta { adapter_idx: pkt.adapter_handle_raw, source_mac, destination_mac },
+    })
+}
+
 fn reinject_packet(ndis: &SharedNdisapi, pkt: &PendingPacket, data: &[u8], on_send: bool) {
-    let ad_handle = unsafe { std::mem::transmute(pkt.adapter_handle_raw) };
+    inject_frame(ndis, pkt.adapter_handle_raw, data, on_send);
+}
+
+fn inject_frame(ndis: &SharedNdisapi, adapter_handle_raw: usize, data: &[u8], on_send: bool) {
+    let ad_handle = unsafe { std::mem::transmute(adapter_handle_raw) };
     let mut ibuf = IntermediateBuffer::new();
+    if data.len() > ibuf.get_data_mut().len() {
+        tracing::warn!("Dropping oversized Ethernet frame");
+        return;
+    }
     ibuf.device_flags = if on_send {
         DirectionFlags::PACKET_FLAG_ON_SEND
     } else {

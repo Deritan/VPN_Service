@@ -1,6 +1,6 @@
 //! Building blocks for the TCP packet stack. This module is not wired into the interceptor.
 
-use std::{io, net::SocketAddrV4, time::Duration};
+use std::{io, net::{Ipv4Addr, SocketAddrV4}, sync::{Arc, atomic::{AtomicBool, Ordering}}, thread, time::Duration};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpStream,
@@ -105,7 +105,7 @@ fn should_remove(state: tcp::State, last_activity: Instant, time_wait_since: &mu
         *time_wait_since = None;
         false
     };
-    state == tcp::State::Closed || expired_time_wait || now >= last_activity + smoltcp::time::Duration::from_secs(120)
+    state == tcp::State::Closed || expired_time_wait || (matches!(state, tcp::State::Listen | tcp::State::SynReceived) && now >= last_activity + smoltcp::time::Duration::from_secs(120))
 }
 
 /// Standalone TCP stack; callers retain responsibility for forwarding socket data.
@@ -142,7 +142,11 @@ impl TcpStack {
     }
 
     /// Queue an IPv4 TCP packet, registering a listener for a new SYN.
-    pub fn receive(&mut self, packet: Vec<u8>, meta: FrameMeta, now: Instant) -> Result<bool, tcp::ListenError> {
+    pub fn receive(&mut self, mut packet: Vec<u8>, meta: FrameMeta, now: Instant) -> Result<bool, tcp::ListenError> {
+        if packet.len() >= 20 && packet[0] >> 4 == 4 && packet[2..4] == [0, 0] {
+            let Ok(len) = u16::try_from(packet.len()) else { return Ok(false); };
+            packet[2..4].copy_from_slice(&len.to_be_bytes());
+        }
         let Some((flow, initial_syn)) = tcp_flow(&packet) else { return Ok(false); };
         if !self.flows.contains_key(&flow) {
             if !initial_syn { return Ok(false); }
@@ -150,8 +154,34 @@ impl TcpStack {
         }
         let entry = self.flows.get_mut(&flow).unwrap();
         if entry.meta.adapter_idx != meta.adapter_idx { return Ok(false); }
+        let ip_header = usize::from(packet[0] & 0x0f) * 4;
+        let total_len = usize::from(u16::from_be_bytes([packet[2], packet[3]]));
+        if total_len > 1500 {
+            let tcp_header = usize::from(packet[ip_header + 12] >> 4) * 4;
+            let header_len = ip_header + tcp_header;
+            let flags = packet[ip_header + 13];
+            // The urgent pointer cannot be copied unchanged across segments.
+            if header_len >= 1500 || flags & 0x20 != 0 { return Ok(false); }
+            let sequence = u32::from_be_bytes(packet[ip_header + 4..ip_header + 8].try_into().unwrap());
+            let payload = &packet[header_len..total_len];
+            let chunk_size = 1500 - header_len;
+            for (index, chunk) in payload.chunks(chunk_size).enumerate() {
+                let offset = index * chunk_size;
+                let mut segment = packet[..header_len].to_vec();
+                segment.extend_from_slice(chunk);
+                let len = (segment.len() as u16).to_be_bytes();
+                segment[2..4].copy_from_slice(&len);
+                let seq = sequence.wrapping_add(offset as u32)
+                    .wrapping_add(u32::from(index != 0 && flags & 0x02 != 0));
+                segment[ip_header + 4..ip_header + 8].copy_from_slice(&seq.to_be_bytes());
+                if index != 0 { segment[ip_header + 13] &= !(0x02 | 0x80); }
+                if offset + chunk.len() != payload.len() { segment[ip_header + 13] &= !(0x01 | 0x08); }
+                self.device.push(segment);
+            }
+        } else {
+            self.device.push(packet);
+        }
         entry.last_activity = now;
-        self.device.push(packet);
         Ok(true)
     }
 
@@ -248,6 +278,166 @@ pub async fn socks5_connect(
     .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "SOCKS5 handshake timed out"))?
 }
 
+pub struct InboundTcpPacket {
+    pub ipv4_bytes: Vec<u8>,
+    pub meta: FrameMeta,
+}
+
+struct Bridge {
+    to_proxy: Option<tokio::sync::mpsc::Sender<Vec<u8>>>,
+    from_proxy: tokio::sync::mpsc::Receiver<Vec<u8>>,
+    task: tokio::task::JoinHandle<()>,
+    pending: Option<(Vec<u8>, usize)>,
+    input_closed: bool,
+    output_closed: bool,
+    failed: Arc<AtomicBool>,
+}
+
+pub struct TcpProxyRuntime {
+    sender: crossbeam_channel::Sender<InboundTcpPacket>,
+    stopped: Arc<AtomicBool>,
+    thread: Option<thread::JoinHandle<()>>,
+    wake: crossbeam_channel::Sender<()>,
+}
+
+impl TcpProxyRuntime {
+    pub fn start(
+        handle: tokio::runtime::Handle,
+        socks_port: Arc<dyn Fn() -> Option<u16> + Send + Sync>,
+        output: Arc<dyn Fn(EthernetFrame) + Send + Sync>,
+    ) -> io::Result<Self> {
+        let (sender, receiver) = crossbeam_channel::bounded::<InboundTcpPacket>(4096);
+        let (wake_tx, wake_rx) = crossbeam_channel::bounded::<()>(1);
+        let wake = wake_tx.clone();
+        let stopped = Arc::new(AtomicBool::new(false));
+        let stop = Arc::clone(&stopped);
+        let thread = thread::Builder::new().name("tcp-proxy-stack".into()).spawn(move || {
+            let start = std::time::Instant::now();
+            let now = || Instant::from_millis(start.elapsed().as_millis().min(i64::MAX as u128) as i64);
+            let mut stack = TcpStack::new(now());
+            let mut bridges: HashMap<TcpFlow, Bridge> = HashMap::new();
+            while !stop.load(Ordering::Acquire) {
+                let wait = stack.interface.poll_delay(now(), &stack.sockets)
+                    .map(|delay| Duration::from_millis(delay.total_millis().clamp(1, 50)))
+                    .unwrap_or(Duration::from_millis(50));
+                crossbeam_channel::select! {
+                    recv(receiver) -> packet => if let Ok(packet) = packet {
+                        let _ = stack.receive(packet.ipv4_bytes, packet.meta, now());
+                    },
+                    recv(wake_rx) -> _ => {},
+                    default(wait) => {},
+                }
+                for packet in receiver.try_iter().take(127) {
+                    let _ = stack.receive(packet.ipv4_bytes, packet.meta, now());
+                }
+                for frame in stack.poll(now()) { output(frame); }
+                for (&flow, entry) in &stack.flows {
+                    if bridges.contains_key(&flow) { continue; }
+                    let (to_proxy, mut outgoing) = tokio::sync::mpsc::channel::<Vec<u8>>(8);
+                    let (incoming, from_proxy) = tokio::sync::mpsc::channel::<Vec<u8>>(8);
+                    let port = socks_port();
+                    let failed = Arc::new(AtomicBool::new(false));
+                    let task_failed = Arc::clone(&failed);
+                    let wake = wake_tx.clone();
+                    let task = handle.spawn(async move {
+                        let stream = match port {
+                            Some(port) => socks5_connect(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port), flow.destination, Duration::from_secs(10)).await,
+                            None => Err(io::Error::new(io::ErrorKind::NotConnected, "SOCKS port unavailable")),
+                        };
+                        let stream = match stream {
+                            Ok(stream) => stream,
+                            Err(_) => { task_failed.store(true, Ordering::Release); drop(outgoing); drop(incoming); let _ = wake.try_send(()); return; }
+                        };
+                        let (mut reader, mut writer) = stream.into_split();
+                        let send_wake = wake.clone();
+                        let send_failed = Arc::clone(&task_failed);
+                        let send = async move {
+                            while let Some(data) = outgoing.recv().await {
+                                let _ = send_wake.try_send(());
+                                if writer.write_all(&data).await.is_err() { send_failed.store(true, Ordering::Release); let _ = send_wake.try_send(()); return; }
+                            }
+                            let _ = writer.shutdown().await;
+                        };
+                        let receive = async move {
+                            let mut buf = vec![0; 16 * 1024];
+                            loop {
+                                match reader.read(&mut buf).await {
+                                    Ok(0) => break,
+                                    Err(_) => { task_failed.store(true, Ordering::Release); break; }
+                                    Ok(n) => {
+                                        if incoming.send(buf[..n].to_vec()).await.is_err() { break; }
+                                        let _ = wake.try_send(());
+                                    }
+                                }
+                            }
+                            drop(incoming);
+                            let _ = wake.try_send(());
+                        };
+                        tokio::join!(send, receive);
+                    });
+                    let _ = entry;
+                    bridges.insert(flow, Bridge { to_proxy: Some(to_proxy), from_proxy, task, pending: None, input_closed: false, output_closed: false, failed });
+                }
+                for (flow, bridge) in bridges.iter_mut() {
+                    let Some(entry) = stack.flows.get(flow) else { continue; };
+                    let socket = stack.sockets.get_mut::<tcp::Socket>(entry.socket);
+                    if bridge.failed.load(Ordering::Acquire) || bridge.to_proxy.as_ref().is_some_and(|sender| sender.is_closed()) {
+                        socket.abort();
+                        continue;
+                    }
+                    while socket.can_recv() {
+                        let Some(Ok(permit)) = bridge.to_proxy.as_ref().map(|sender| sender.try_reserve()) else { break; };
+                        let _ = socket.recv(|data| {
+                            let n = data.len().min(16 * 1024);
+                            permit.send(data[..n].to_vec());
+                            (n, ())
+                        });
+                    }
+                    if !socket.may_recv() && socket.recv_queue() == 0 && !bridge.input_closed && socket.state() != tcp::State::SynReceived && socket.state() != tcp::State::Listen {
+                        bridge.input_closed = true;
+                        // Closing the sender lets the proxy write half finish after queued data.
+                        bridge.to_proxy = None;
+                    }
+                    loop {
+                        if bridge.pending.is_none() && !bridge.output_closed {
+                            match bridge.from_proxy.try_recv() {
+                                Ok(data) => bridge.pending = Some((data, 0)),
+                                Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => bridge.output_closed = true,
+                                Err(tokio::sync::mpsc::error::TryRecvError::Empty) => {}
+                            }
+                        }
+                        let Some((data, offset)) = &mut bridge.pending else { break; };
+                        if !socket.can_send() { break; }
+                        match socket.send_slice(&data[*offset..]) {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => *offset += n,
+                        }
+                        if *offset == data.len() { bridge.pending = None; }
+                    }
+                    if bridge.output_closed && bridge.pending.is_none() { socket.close(); }
+                }
+                bridges.retain(|flow, bridge| {
+                    if stack.flows.contains_key(flow) { true } else { bridge.task.abort(); false }
+                });
+            }
+            for (_, bridge) in bridges { bridge.task.abort(); }
+        })?;
+        Ok(Self { sender, stopped, thread: Some(thread), wake })
+    }
+
+    pub fn sender(&self) -> crossbeam_channel::Sender<InboundTcpPacket> { self.sender.clone() }
+
+    pub fn stop(&mut self) {
+        self.stopped.store(true, Ordering::Release);
+        let _ = self.wake.try_send(());
+        if let Some(thread) = self.thread.take() { let _ = thread.join(); }
+    }
+}
+
+impl Drop for TcpProxyRuntime {
+    fn drop(&mut self) { self.stop(); }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -261,6 +451,85 @@ mod tests {
             .write(&mut packet, &[])
             .unwrap();
         packet
+    }
+
+    #[tokio::test]
+    async fn runtime_bridges_echo() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut greeting = [0; 3];
+            stream.read_exact(&mut greeting).await.unwrap();
+            stream.write_all(&[5, 0]).await.unwrap();
+            let mut request = [0; 10];
+            stream.read_exact(&mut request).await.unwrap();
+            assert_eq!(&request[4..8], &[198, 51, 100, 20]);
+            stream.write_all(&[5, 0, 0, 1, 127, 0, 0, 1, 0, 1]).await.unwrap();
+            let mut data = [0; 5];
+            stream.read_exact(&mut data).await.unwrap();
+            assert_eq!(&data, b"hello");
+            stream.write_all(&data).await.unwrap();
+        });
+        let (frames, received) = crossbeam_channel::unbounded();
+        let mut runtime = TcpProxyRuntime::start(tokio::runtime::Handle::current(), Arc::new(move || Some(port)), Arc::new(move |frame| { let _ = frames.send(frame); })).unwrap();
+        let sender = runtime.sender();
+        let meta = FrameMeta { adapter_idx: 7, source_mac: [1; 6], destination_mac: [2; 6] };
+        sender.send(InboundTcpPacket { ipv4_bytes: syn([198, 51, 100, 20]), meta }).unwrap();
+        let result = tokio::task::spawn_blocking(move || {
+            let frame = received.recv_timeout(Duration::from_secs(3)).unwrap();
+            assert_eq!(frame.adapter_idx, 7);
+            assert_eq!(&frame.bytes[..14], &[1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 8, 0]);
+            let parsed = etherparse::SlicedPacket::from_ip(&frame.bytes[14..]).unwrap();
+            let tcp = match parsed.transport.unwrap() { etherparse::TransportSlice::Tcp(tcp) => tcp, _ => panic!() };
+            assert!(tcp.syn() && tcp.ack());
+            let ack = tcp.sequence_number().wrapping_add(1);
+            let mut packet = Vec::new();
+            etherparse::PacketBuilder::ipv4([192, 0, 2, 10], [198, 51, 100, 20], 64)
+                .tcp(40000, 80, 124, 4096).ack(ack).write(&mut packet, &[]).unwrap();
+            sender.send(InboundTcpPacket { ipv4_bytes: packet, meta }).unwrap();
+            let mut packet = Vec::new();
+            etherparse::PacketBuilder::ipv4([192, 0, 2, 10], [198, 51, 100, 20], 64)
+                .tcp(40000, 80, 124, 4096).ack(ack).psh().write(&mut packet, b"hello").unwrap();
+            sender.send(InboundTcpPacket { ipv4_bytes: packet, meta }).unwrap();
+            let deadline = std::time::Instant::now() + Duration::from_secs(3);
+            while let Ok(frame) = received.recv_timeout(deadline.saturating_duration_since(std::time::Instant::now())) {
+                let parsed = etherparse::SlicedPacket::from_ip(&frame.bytes[14..]).unwrap();
+                if let Some(etherparse::TransportSlice::Tcp(tcp)) = parsed.transport {
+                    if tcp.payload() == b"hello" { assert_eq!(frame.adapter_idx, 7); assert_eq!(&frame.bytes[..12], &[1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2]); return true; }
+                }
+            }
+            false
+        }).await.unwrap();
+        runtime.stop();
+        server.await.unwrap();
+        assert!(result);
+    }
+
+    #[tokio::test]
+    async fn runtime_aborts_when_proxy_unavailable() {
+        let (frames, received) = crossbeam_channel::unbounded();
+        let mut runtime = TcpProxyRuntime::start(
+            tokio::runtime::Handle::current(),
+            Arc::new(|| None),
+            Arc::new(move |frame| { let _ = frames.send(frame); }),
+        ).unwrap();
+        runtime.sender().send(InboundTcpPacket {
+            ipv4_bytes: syn([198, 51, 100, 20]),
+            meta: FrameMeta { adapter_idx: 7, source_mac: [1; 6], destination_mac: [2; 6] },
+        }).unwrap();
+        let result = tokio::task::spawn_blocking(move || {
+            let deadline = std::time::Instant::now() + Duration::from_secs(3);
+            while let Ok(frame) = received.recv_timeout(deadline.saturating_duration_since(std::time::Instant::now())) {
+                let parsed = etherparse::SlicedPacket::from_ip(&frame.bytes[14..]).unwrap();
+                if let Some(etherparse::TransportSlice::Tcp(tcp)) = parsed.transport {
+                    if tcp.rst() { return true; }
+                }
+            }
+            false
+        }).await.unwrap();
+        runtime.stop();
+        assert!(result, "connection failure must emit a TCP reset");
     }
 
     #[test]
@@ -306,6 +575,37 @@ mod tests {
     }
 
     #[test]
+    fn oversized_tcp_is_segmented_with_sequence_and_final_flags() {
+        let now = Instant::from_millis(0);
+        let mut stack = TcpStack::new(now);
+        let meta = FrameMeta { adapter_idx: 0, source_mac: [1; 6], destination_mac: [2; 6] };
+        stack.receive(syn([198, 51, 100, 20]), meta, now).unwrap();
+        stack.device.incoming.clear();
+        let payload: Vec<u8> = (0..4000).map(|i| i as u8).collect();
+        let mut packet = Vec::new();
+        etherparse::PacketBuilder::ipv4([192, 0, 2, 10], [198, 51, 100, 20], 64)
+            .tcp(40000, 80, u32::MAX - 100, 4096).ack(1).psh().fin()
+            .write(&mut packet, &payload).unwrap();
+        packet[2..4].fill(0);
+        packet[10..12].fill(0);
+        packet[36..38].fill(0);
+        assert!(stack.receive(packet, meta, now).unwrap());
+        assert_eq!(stack.device.incoming.len(), 3);
+        let mut reconstructed = Vec::new();
+        for (index, segment) in stack.device.incoming.iter().enumerate() {
+            assert!(segment.len() <= 1500);
+            assert_eq!(u16::from_be_bytes([segment[2], segment[3]]) as usize, segment.len());
+            let parsed = etherparse::SlicedPacket::from_ip(segment).unwrap();
+            let tcp = match parsed.transport.unwrap() { etherparse::TransportSlice::Tcp(tcp) => tcp, _ => panic!() };
+            assert_eq!(tcp.sequence_number(), (u32::MAX - 100).wrapping_add(reconstructed.len() as u32));
+            assert_eq!(tcp.fin(), index == 2);
+            assert_eq!(tcp.psh(), index == 2);
+            reconstructed.extend_from_slice(tcp.payload());
+        }
+        assert_eq!(reconstructed, payload);
+    }
+
+    #[test]
     fn cleanup_policy_time_wait_and_idle() {
         let at = Instant::from_millis;
         let mut time_wait = None;
@@ -314,7 +614,7 @@ mod tests {
         assert!(should_remove(tcp::State::TimeWait, at(0), &mut time_wait, at(6000)));
         assert!(should_remove(tcp::State::Closed, at(0), &mut None, at(0)));
         assert!(!should_remove(tcp::State::Established, at(1000), &mut None, at(120999)));
-        assert!(should_remove(tcp::State::Established, at(1000), &mut None, at(121000)));
+        assert!(!should_remove(tcp::State::Established, at(1000), &mut None, at(121000)));
     }
 
     #[test]
