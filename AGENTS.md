@@ -23,7 +23,8 @@
 - **MVP-2** (NDISAPI `SENT_TUNNEL | RECV_TUNNEL`, батчинг 128, async `port-resolver`, `process_table` с `PROCESS_QUERY_LIMITED_INFORMATION` и `CreationTime`, loop prevention для `mihomo.exe`, безопасный сброс адаптеров в `mode = 0`): готов.
 - **MVP-3** (DNS-перехват, `TTL=1`, RAM-кэши, ETW Event ID 3006 + AutoDoH): в работе (разбит на MVP-3A и MVP-3B): готов.
 - MVP-4A-1 (IpAddr keys + IPv6 drop) и MVP-4A-2a (socks5_connect + автономный smoltcp TcpStack в stack.rs): готовы. 
-- В работе: MVP-4A-2b (мост TcpStack <-> SOCKS5 и подключение TCP PROXY в interceptor.rs).
+- MVP-4A-1 (IPv6 drop) и MVP-4A-2 (smoltcp TCP -> SOCKS5, проверено вживую на ndisrd.sys): готовы.
+- В работе: MVP-4A-3 (UDP ASSOCIATE) и MVP-4B (UI в трее)
 
 ## 4. Критичные технические инварианты
 - **Fast-path NDISAPI:** в выделенном OS-потоке перехвата запрещены `tokio::sync::Mutex`, синхронный `GetExtendedTcpTable`/`GetExtendedUdpTable` и ожидание ETW/сети.
