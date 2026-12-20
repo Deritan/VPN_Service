@@ -16,6 +16,7 @@ pub mod pipe_server;
 pub mod process_table;
 pub mod service;
 pub mod stack;
+pub mod udp;
 
 pub struct AppState {
     pub config_path: PathBuf,

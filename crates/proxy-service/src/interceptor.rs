@@ -30,6 +30,7 @@ use crate::AppState;
 use crate::dns;
 use crate::process_table::{PortOwner, Proto, is_bypass_ipv4};
 use crate::stack::{EthernetFrame, FrameMeta, InboundTcpPacket, TcpProxyRuntime};
+use crate::udp::{InboundUdpPacket, UdpProxyRuntime};
 
 const BATCH_SIZE: usize = 128;
 const IF_TYPE_SOFTWARE_LOOPBACK: u32 = 24;
@@ -87,6 +88,7 @@ impl InterceptorController {
         )?));
 
         let tcp_sender = Arc::new(ArcSwapOption::<Sender<InboundTcpPacket>>::empty());
+        let udp_sender = Arc::new(ArcSwapOption::<tokio::sync::mpsc::Sender<InboundUdpPacket>>::empty());
         let (pending_tx, pending_rx) = bounded::<PendingPacket>(2048);
         let (dns_tx, dns_rx) = bounded::<(PendingPacket, Option<PortOwner>)>(512);
         let dns_state = Arc::clone(&state);
@@ -103,6 +105,7 @@ impl InterceptorController {
         let worker_throttle = Arc::clone(&log_throttle);
         let worker_ctrl = Arc::clone(&ctrl);
         let worker_tcp = Arc::clone(&tcp_sender);
+        let worker_udp = Arc::clone(&udp_sender);
         let worker_handle = std::thread::Builder::new()
             .name("port-resolver".into())
             .spawn(move || {
@@ -114,6 +117,7 @@ impl InterceptorController {
                     dns_tx,
                     worker_ctrl,
                     worker_tcp,
+                    worker_udp,
                 );
             })?;
 
@@ -132,6 +136,7 @@ impl InterceptorController {
                     main_throttle,
                     runtime_handle,
                     tcp_sender,
+                    udp_sender,
                 ) {
                     main_state.log(
                         LogLevel::Error,
@@ -379,8 +384,10 @@ fn run_ndisapi_loop(
     log_throttle: Arc<DashMap<(u32, IpAddr, u16), Instant>>,
     runtime_handle: tokio::runtime::Handle,
     tcp_sender: Arc<ArcSwapOption<Sender<InboundTcpPacket>>>,
+    udp_sender: Arc<ArcSwapOption<tokio::sync::mpsc::Sender<InboundUdpPacket>>>,
 ) -> Result<()> {
     let mut tcp_runtime: Option<TcpProxyRuntime> = None;
+    let mut udp_runtime: Option<UdpProxyRuntime> = None;
     let adapters = select_active_adapters(&ndis, &state)?;
     let mut guard = AdaptersGuard {
         ndis: Arc::clone(&ndis),
@@ -412,6 +419,10 @@ fn run_ndisapi_loop(
         let generation = ctrl.generation.load(Ordering::SeqCst);
         if runtime_generation.is_some_and(|g| g != generation) || !enabled_now {
             tcp_sender.store(None);
+            udp_sender.store(None);
+            if let Some(mut runtime) = udp_runtime.take() {
+                runtime.stop();
+            }
             if let Some(mut runtime) = tcp_runtime.take() {
                 runtime.stop();
             }
@@ -436,6 +447,26 @@ fn run_ndisapi_loop(
                 Err(error) => state.log(LogLevel::Error, LogCategory::Interceptor, None, None, None,
                     format!("TCP proxy runtime unavailable: {error}")),
             }
+        }
+        if enabled_now && udp_runtime.is_none() {
+            let output_ndis = Arc::clone(&ndis);
+            let output_ctrl = Arc::clone(&ctrl);
+            let output = Arc::new(move |frame: EthernetFrame| {
+                let _lock = output_ctrl.dispatch_lock.lock().unwrap_or_else(|e| e.into_inner());
+                if output_ctrl.enabled.load(Ordering::SeqCst)
+                    && output_ctrl.generation.load(Ordering::SeqCst) == generation {
+                    inject_frame(&output_ndis, frame.adapter_idx, &frame.bytes, false);
+                }
+            });
+            let log_state = Arc::clone(&state);
+            let on_session = Arc::new(move |pid: u32, exe: &str, destination: std::net::SocketAddrV4| {
+                log_state.log(LogLevel::Info, LogCategory::Interceptor, Some(pid), Some(exe.to_owned()),
+                    Some("PROXY".into()), format!("[{exe}/{pid}] [UDP] [{destination}] -> PROXY (socks5-udp)"));
+            });
+            let runtime = UdpProxyRuntime::start(runtime_handle.clone(), socks_port.clone(), output, on_session);
+            udp_sender.store(Some(Arc::new(runtime.sender())));
+            udp_runtime = Some(runtime);
+            runtime_generation = Some(generation);
         }
         guard.set_tunnel_mode(enabled_now, &state);
 
@@ -533,6 +564,10 @@ fn run_ndisapi_loop(
     }
 
     tcp_sender.store(None);
+    udp_sender.store(None);
+    if let Some(mut runtime) = udp_runtime.take() {
+        runtime.stop();
+    }
     if let Some(mut runtime) = tcp_runtime.take() {
         runtime.stop();
     }
@@ -692,14 +727,15 @@ fn classify_packet(
             }
         }
     }
-    if proto != Proto::Tcp && !is_dns && let Some(owner) = state.process_table.lookup_port(proto, local_ip, local_port) {
-        if tcp_fin_or_rst {
-            state
-                .process_table
-                .invalidate_port(proto, local_ip, local_port);
+    if proto == Proto::Udp && !is_dns {
+        if !on_send {
+            return PacketDecision::PassThrough;
         }
-        log_if_proxy(&owner, proto, remote_ip, remote_port, state, log_throttle);
-        return PacketDecision::PassThrough;
+        if let Some(owner) = state.process_table.lookup_port(proto, local_ip, local_port) {
+            if owner.is_mihomo || owner.action == RuleAction::Direct {
+                return PacketDecision::PassThrough;
+            }
+        }
     }
 
     if tcp_fin_or_rst && proto != Proto::Tcp {
@@ -720,7 +756,7 @@ fn classify_packet(
 
     if pending_tx.try_send(pending).is_err() {
         // An unclassified DNS query must not escape directly under load.
-        return if on_send && (is_dns || proto == Proto::Tcp) {
+        return if on_send {
             PacketDecision::Deferred
         } else {
             PacketDecision::PassThrough
@@ -769,7 +805,6 @@ fn log_ipv6_drop(
 
 fn log_if_proxy(
     owner: &PortOwner,
-    proto: Proto,
     remote_ip: IpAddr,
     remote_port: u16,
     state: &AppState,
@@ -791,12 +826,8 @@ fn log_if_proxy(
             LogCategory::Interceptor,
             Some(owner.pid),
             Some(owner.exe_name.clone()),
-            Some(if proto == Proto::Tcp { "PROXY" } else { "PROXY (observe/passthrough)" }.into()),
-            if proto == Proto::Tcp {
-                format!("[{}/{}] [TCP] [{remote_ip}:{remote_port}] -> PROXY (socks5)", owner.exe_name, owner.pid)
-            } else {
-                format!("{:?} {} ({}) -> {remote_ip}:{remote_port}", proto, owner.exe_name, owner.pid)
-            },
+            Some("PROXY".into()),
+            format!("[{}/{}] [TCP] [{remote_ip}:{remote_port}] -> PROXY (socks5)", owner.exe_name, owner.pid),
         );
     }
 }
@@ -809,6 +840,7 @@ fn run_pending_worker(
     dns_tx: Sender<(PendingPacket, Option<PortOwner>)>,
     ctrl: Arc<InterceptorController>,
     tcp_sender: Arc<ArcSwapOption<Sender<InboundTcpPacket>>>,
+    udp_sender: Arc<ArcSwapOption<tokio::sync::mpsc::Sender<InboundUdpPacket>>>,
 ) {
     while let Ok(first) = pending_rx.recv() {
         let mut batch = vec![first];
@@ -881,7 +913,7 @@ fn run_pending_worker(
                             Some(TransportSlice::Tcp(tcp)) => Some(tcp.syn() && !tcp.ack()),
                             _ => None,
                         }).unwrap_or(false) {
-                            log_if_proxy(o, pkt.proto, pkt.remote_ip, pkt.remote_port, &state, &log_throttle);
+                            log_if_proxy(o, pkt.remote_ip, pkt.remote_port, &state, &log_throttle);
                         }
                         if pkt.on_send {
                             if let (Some(sender), Some(packet)) = (tcp_sender.load_full(), tcp_inbound(&pkt)) {
@@ -896,18 +928,25 @@ fn run_pending_worker(
                 }
                 continue;
             }
-            if let Some(o) = &owner {
-                log_if_proxy(
-                    o,
-                    pkt.proto,
-                    pkt.remote_ip,
-                    pkt.remote_port,
-                    &state,
-                    &log_throttle,
-                );
+            let _lock = ctrl.dispatch_lock.lock().unwrap_or_else(|e| e.into_inner());
+            if !ctrl.enabled.load(Ordering::SeqCst) || ctrl.generation.load(Ordering::SeqCst) != pkt.generation {
+                continue;
             }
-
-            reinject_packet(&ndis, &pkt, &pkt.data, pkt.on_send);
+            match owner.as_ref() {
+                Some(o) if o.action == RuleAction::Proxy && !o.is_mihomo => {
+                    if pkt.on_send {
+                        if let (Some(sender), Some(packet)) = (udp_sender.load_full(), udp_inbound(&pkt, o)) {
+                            if sender.try_send(packet).is_err() {
+                                tracing::warn!("UDP proxy queue unavailable; packet dropped");
+                            }
+                        }
+                    } else {
+                        reinject_packet(&ndis, &pkt, &pkt.data, false);
+                    }
+                }
+                Some(_) => reinject_packet(&ndis, &pkt, &pkt.data, pkt.on_send),
+                None => { /* Unknown UDP ownership must not leak. */ }
+            }
         }
     }
 }
@@ -1233,6 +1272,11 @@ fn tcp_inbound(pkt: &PendingPacket) -> Option<InboundTcpPacket> {
         ipv4_bytes: data[14..].to_vec(),
         meta: FrameMeta { adapter_idx: pkt.adapter_handle_raw, source_mac, destination_mac },
     })
+}
+
+fn udp_inbound(pkt: &PendingPacket, owner: &PortOwner) -> Option<InboundUdpPacket> {
+    let tcp = tcp_inbound(pkt)?;
+    Some(InboundUdpPacket { frame: tcp.ipv4_bytes, meta: tcp.meta, pid: owner.pid, exe_name: owner.exe_name.clone() })
 }
 
 fn reinject_packet(ndis: &SharedNdisapi, pkt: &PendingPacket, data: &[u8], on_send: bool) {

@@ -60,7 +60,6 @@ smoltcp = { version = "0.14.0", default-features = false, features = [
     "socket-tcp",
 ] }
 hickory-proto = "0.26.4"
-fast-socks5 = "1.0.0"
 ferrisetw = "1.2.0"
 
 # UI / Трей
