@@ -22,6 +22,8 @@ pub struct AppConfig {
     #[serde(default = "default_pipe_name")]
     pub pipe_name: String,
     #[serde(default)]
+    pub adapters: Vec<String>,
+    #[serde(default)]
     pub mihomo: MihomoConfig,
     #[serde(default)]
     pub rules: RulesConfig,
@@ -42,6 +44,7 @@ impl Default for AppConfig {
         Self {
             enabled: default_enabled(),
             pipe_name: default_pipe_name(),
+            adapters: Vec::new(),
             mihomo: MihomoConfig::default(),
             rules: RulesConfig::default(),
             dns: DnsConfig::default(),

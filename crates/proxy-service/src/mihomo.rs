@@ -3,7 +3,7 @@ use proxy_common::config::MihomoConfig;
 use proxy_common::logging::{LogCategory, LogLevel};
 use serde::Deserialize;
 use std::os::windows::io::AsRawHandle;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -193,7 +193,29 @@ pub fn validate_mihomo_yaml(config_path: &Path) -> Result<u16> {
     Ok(port)
 }
 
-fn spawn_mihomo(cfg: &MihomoConfig, manager: &MihomoManager) -> Result<(u32, u16)> {
+fn resolve_mihomo_paths(cfg: &MihomoConfig, app_config_path: &Path) -> Result<MihomoConfig> {
+    let config_path = if app_config_path.is_absolute() {
+        app_config_path.to_path_buf()
+    } else {
+        std::env::current_dir()?.join(app_config_path)
+    };
+    let base = config_path.parent().context("Config path has no parent directory")?;
+    let resolve = |path: &Path| -> PathBuf {
+        if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            base.join(path)
+        }
+    };
+    let mut resolved = cfg.clone();
+    resolved.exe_path = resolve(&cfg.exe_path);
+    resolved.config_path = resolve(&cfg.config_path);
+    resolved.working_dir = cfg.working_dir.as_deref().map(resolve);
+    Ok(resolved)
+}
+
+fn spawn_mihomo(cfg: &MihomoConfig, app_config_path: &Path, manager: &MihomoManager) -> Result<(u32, u16)> {
+    let cfg = resolve_mihomo_paths(cfg, app_config_path)?;
     if !cfg.exe_path.exists() {
         bail!("Бинарник mihomo.exe не найден: {}", cfg.exe_path.display());
     }
@@ -237,7 +259,7 @@ pub async fn run_supervisor(state: Arc<AppState>) {
     loop {
         let cfg = state.config.load().mihomo.clone();
 
-        match spawn_mihomo(&cfg, &state.mihomo) {
+        match spawn_mihomo(&cfg, &state.config_path, &state.mihomo) {
             Ok((pid, socks_port)) => {
                 backoff_ms = cfg.restart_backoff_ms;
                 if let Ok(mut st) = state.mihomo.state.lock() {
@@ -346,6 +368,39 @@ pub async fn run_supervisor(state: Arc<AppState>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resolve_paths_relative_to_app_config_without_mutating_it() {
+        let base = std::env::temp_dir().join("portable-vpn");
+        let cfg = MihomoConfig {
+            exe_path: PathBuf::from("mihomo/mihomo.exe"),
+            config_path: PathBuf::from("mihomo/config.yaml"),
+            working_dir: Some(PathBuf::from("mihomo")),
+            ..MihomoConfig::default()
+        };
+        let resolved = resolve_mihomo_paths(&cfg, &base.join("config.toml")).unwrap();
+        assert_eq!(resolved.exe_path, base.join("mihomo/mihomo.exe"));
+        assert_eq!(resolved.config_path, base.join("mihomo/config.yaml"));
+        assert_eq!(resolved.working_dir, Some(base.join("mihomo")));
+        assert_eq!(cfg.exe_path, PathBuf::from("mihomo/mihomo.exe"));
+        assert_eq!(cfg.config_path, PathBuf::from("mihomo/config.yaml"));
+        assert_eq!(cfg.working_dir, Some(PathBuf::from("mihomo")));
+    }
+
+    #[test]
+    fn resolve_paths_preserves_absolute_paths_and_handles_relative_config() {
+        let absolute = std::env::temp_dir().join("external");
+        let cfg = MihomoConfig {
+            exe_path: absolute.join("mihomo.exe"),
+            config_path: PathBuf::from("config.yaml"),
+            working_dir: None,
+            ..MihomoConfig::default()
+        };
+        let resolved = resolve_mihomo_paths(&cfg, Path::new("portable/config.toml")).unwrap();
+        assert_eq!(resolved.exe_path, cfg.exe_path);
+        assert_eq!(resolved.config_path, std::env::current_dir().unwrap().join("portable/config.yaml"));
+        assert_eq!(resolved.working_dir, None);
+    }
 
     #[test]
     fn reject_tun_in_mihomo_yaml() {

@@ -12,7 +12,7 @@ use windows_service::{define_windows_service, service_dispatcher};
 
 use crate::{AppState, run_core};
 
-pub const SERVICE_NAME: &str = "VpnProxyService";
+pub const SERVICE_NAME: &str = "VpnProxyRouter";
 
 static SERVICE_CONFIG_PATH: OnceLock<PathBuf> = OnceLock::new();
 

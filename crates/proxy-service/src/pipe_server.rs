@@ -162,6 +162,31 @@ mod tests {
     }
 
     #[test]
+    fn update_adapters_preserves_other_settings() {
+        let dir = std::env::temp_dir().join(format!("vpn-adapters-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+        let mut original = AppConfig::default();
+        original.mihomo.exe_path = r"mihomo\mihomo.exe".into();
+        original.mihomo.config_path = r"mihomo\config.yaml".into();
+        original.mihomo.working_dir = Some("mihomo".into());
+        original.save(&path).unwrap();
+        let state = AppState::new(path.clone(), original.clone());
+        let adapters = vec![r"\DEVICE\{123}".to_owned()];
+        let response = process_request(IpcRequest::UpdateAdapters { adapters: adapters.clone() }, &state);
+        assert!(matches!(response, IpcResponse::Ok), "{response:?}");
+        let disk = AppConfig::load(&path).unwrap();
+        assert_eq!(disk.adapters, adapters);
+        assert_eq!(state.config.load().adapters, adapters);
+        assert_eq!(disk.mihomo.exe_path, original.mihomo.exe_path);
+        assert_eq!(disk.mihomo.config_path, original.mihomo.config_path);
+        assert_eq!(disk.mihomo.working_dir, original.mihomo.working_dir);
+        assert_eq!(disk.pipe_name, original.pipe_name);
+        assert_eq!(disk.enabled, original.enabled);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn rejects_directory_junction() {
         let dir = std::env::temp_dir().join(format!("vpn-reparse-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -285,6 +310,28 @@ fn process_request(req: IpcRequest, state: &AppState) -> IpcResponse {
             IpcResponse::Ok
         }
         IpcRequest::GetRules => IpcResponse::Rules(state.config.load().rules.clone()),
+        IpcRequest::ListAdapters => {
+            match crate::adapters::list_adapters(&state.config.load().adapters) {
+                Ok(adapters) => IpcResponse::Adapters(adapters),
+                Err(e) => IpcResponse::Error(format!("Ошибка получения адаптеров: {e:#}")),
+            }
+        }
+        IpcRequest::UpdateAdapters { adapters } => {
+            let _guard = state.config_update_lock.lock().unwrap_or_else(|e| e.into_inner());
+            if adapters.iter().any(|name| name.trim().is_empty() || name.contains('\0')) {
+                return IpcResponse::Error("Adapter names must not be empty or contain NUL".into());
+            }
+            let mut config = (**state.config.load()).clone();
+            config.adapters = adapters;
+            match persist_config(&state.config_path, &config) {
+                Ok(()) => {
+                    if let Some(ctrl) = state.interceptor.get() { ctrl.set_adapters(config.adapters.clone()); }
+                    state.config.store(Arc::new(config));
+                    IpcResponse::Ok
+                }
+                Err(e) => IpcResponse::Error(format!("Ошибка сохранения конфига: {e:#}")),
+            }
+        }
         IpcRequest::ListRunningProcesses => {
             let _guard = state.config_update_lock.lock().unwrap_or_else(|e| e.into_inner());
             IpcResponse::RunningProcesses(state.process_table.list_running_processes(&state.config.load(), state.mihomo.snapshot().pid))

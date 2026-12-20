@@ -9,21 +9,14 @@ use ndisapi::{
 };
 use proxy_common::config::RuleAction;
 use proxy_common::logging::{LogCategory, LogLevel};
-use std::collections::HashSet;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
-use windows::Win32::NetworkManagement::IpHelper::{
-    GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_DNS_SERVER, GAA_FLAG_SKIP_MULTICAST, GetAdaptersAddresses,
-    IP_ADAPTER_ADDRESSES_LH,
-};
-use windows::Win32::NetworkManagement::Ndis::IfOperStatusUp;
-use windows::Win32::Networking::WinSock::AF_INET;
 use windows::Win32::System::Threading::{
-    CreateEventW, ResetEvent, SetEvent, WaitForMultipleObjects,
+    CreateEventW, SetEvent, WaitForMultipleObjects,
 };
 
 use crate::AppState;
@@ -33,7 +26,6 @@ use crate::stack::{EthernetFrame, FrameMeta, InboundTcpPacket, TcpProxyRuntime};
 use crate::udp::{InboundUdpPacket, UdpProxyRuntime};
 
 const BATCH_SIZE: usize = 128;
-const IF_TYPE_SOFTWARE_LOOPBACK: u32 = 24;
 
 struct SharedNdisapi(Ndisapi);
 unsafe impl Send for SharedNdisapi {}
@@ -66,6 +58,8 @@ pub struct InterceptorController {
     threads: std::sync::Mutex<Vec<JoinHandle<()>>>,
     generation: AtomicU64,
     dispatch_lock: std::sync::Mutex<()>,
+    adapters: std::sync::Mutex<Vec<String>>,
+    adapter_revision: AtomicU64,
 }
 
 impl InterceptorController {
@@ -81,6 +75,8 @@ impl InterceptorController {
             threads: std::sync::Mutex::new(Vec::new()),
             generation: AtomicU64::new(0),
             dispatch_lock: std::sync::Mutex::new(()),
+            adapters: std::sync::Mutex::new(state.config.load().adapters.clone()),
+            adapter_revision: AtomicU64::new(0),
         });
 
         let ndis = Arc::new(SharedNdisapi(Ndisapi::new("NDISRD").context(
@@ -93,10 +89,11 @@ impl InterceptorController {
         let (dns_tx, dns_rx) = bounded::<(PendingPacket, Option<PortOwner>)>(512);
         let dns_state = Arc::clone(&state);
         let dns_ndis = Arc::clone(&ndis);
+        let dns_ctrl = Arc::clone(&ctrl);
         let dns_handle = std::thread::Builder::new()
             .name("dns-worker".into())
             .spawn(move || {
-                run_dns_worker(dns_state, dns_ndis, dns_rx);
+                run_dns_worker(dns_state, dns_ndis, dns_rx, dns_ctrl);
             })?;
         let log_throttle = Arc::new(DashMap::<(u32, IpAddr, u16), Instant>::new());
 
@@ -165,6 +162,19 @@ impl InterceptorController {
         }
         unsafe {
             let _ = SetEvent(HANDLE(self.mode_event as _));
+        }
+    }
+
+    /// Replace the adapter selection. An empty list selects all eligible adapters.
+    /// Rebinding is asynchronous; existing proxy sessions are invalidated immediately.
+    pub fn set_adapters(&self, adapters: Vec<String>) {
+        let _guard = self.dispatch_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut selected = self.adapters.lock().unwrap_or_else(|e| e.into_inner());
+        if *selected != adapters {
+            *selected = adapters;
+            self.generation.fetch_add(1, Ordering::SeqCst);
+            self.adapter_revision.fetch_add(1, Ordering::SeqCst);
+            unsafe { let _ = SetEvent(HANDLE(self.mode_event as _)); }
         }
     }
 
@@ -273,11 +283,21 @@ impl Drop for AdaptersGuard {
     }
 }
 
+fn adapter_selected(name: &str, selection: &[String]) -> bool {
+    selection.is_empty() || selection.iter().any(|item| {
+        name.eq_ignore_ascii_case(item)
+            || name.rsplit_once('{').is_some_and(|(_, suffix)| {
+                let guid = format!("{{{suffix}");
+                guid.eq_ignore_ascii_case(item)
+            })
+    })
+}
+
 fn select_active_adapters(
     ndis: &Arc<SharedNdisapi>,
     state: &AppState,
+    selection: &[String],
 ) -> Result<Vec<ManagedAdapter>> {
-    let active_guids = get_active_ipv4_adapter_names();
     let all = ndis
         .get_tcpip_bound_adapters_info()
         .context("get_tcpip_bound_adapters_info failed")?;
@@ -285,30 +305,18 @@ fn select_active_adapters(
     let mut selected = Vec::new();
     for info in all {
         let name = info.get_name();
-        let name_lower = name.to_lowercase();
-        if info.get_medium() != 0 {
-            continue;
-        }
-        if name_lower.contains("wan")
-            || name_lower.contains("miniport")
-            || name_lower.contains("loopback")
-        {
-            continue;
-        }
-        if info.get_hw_address().iter().all(|&b| b == 0) {
+        if !adapter_selected(&name, selection) {
             continue;
         }
 
-        // Проверяем совпадение GUID с активными IPv4-интерфейсами (если список не пуст)
-        if !active_guids.is_empty()
-            && !active_guids
-                .iter()
-                .any(|g| name_lower.contains(&g.to_lowercase()))
-        {
-            continue;
-        }
-
-        let ev = unsafe { CreateEventW(None, false, false, None)? };
+        let ev = match unsafe { CreateEventW(None, false, false, None) } {
+            Ok(event) => event,
+            Err(error) => {
+                state.log(LogLevel::Warn, LogCategory::Interceptor, None, None, None,
+                    format!("Skipping adapter {name}: CreateEventW failed: {error}"));
+                continue;
+            }
+        };
         let ndis_ev = unsafe { std::mem::transmute_copy(&ev) };
         if let Err(e) = ndis.set_packet_event(info.get_handle(), ndis_ev) {
             unsafe {
@@ -342,40 +350,6 @@ fn select_active_adapters(
     Ok(selected)
 }
 
-fn get_active_ipv4_adapter_names() -> HashSet<String> {
-    let mut result = HashSet::new();
-    let mut size: u32 = 16 * 1024;
-    let mut buf = vec![0u8; size as usize];
-    let flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER;
-
-    let ret = unsafe {
-        GetAdaptersAddresses(
-            AF_INET.0 as u32,
-            flags,
-            None,
-            Some(buf.as_mut_ptr() as *mut IP_ADAPTER_ADDRESSES_LH),
-            &mut size,
-        )
-    };
-    if ret != 0 {
-        return result;
-    }
-
-    let mut cur = buf.as_ptr() as *const IP_ADAPTER_ADDRESSES_LH;
-    while !cur.is_null() {
-        let adapter = unsafe { &*cur };
-        if adapter.OperStatus == IfOperStatusUp
-            && adapter.IfType != IF_TYPE_SOFTWARE_LOOPBACK
-            && !adapter.FirstUnicastAddress.is_null()
-            && let Ok(name) = unsafe { adapter.AdapterName.to_string() }
-        {
-            result.insert(name);
-        }
-        cur = adapter.Next;
-    }
-    result
-}
-
 fn run_ndisapi_loop(
     state: Arc<AppState>,
     ctrl: Arc<InterceptorController>,
@@ -388,12 +362,12 @@ fn run_ndisapi_loop(
 ) -> Result<()> {
     let mut tcp_runtime: Option<TcpProxyRuntime> = None;
     let mut udp_runtime: Option<UdpProxyRuntime> = None;
-    let adapters = select_active_adapters(&ndis, &state)?;
     let mut guard = AdaptersGuard {
         ndis: Arc::clone(&ndis),
-        adapters,
+        adapters: Vec::new(),
         active_mode: false,
     };
+    let mut bound_revision = None;
 
     let socks_state = Arc::clone(&state);
     let socks_port = Arc::new(move || socks_state.mihomo.snapshot().socks_port);
@@ -415,6 +389,23 @@ fn run_ndisapi_loop(
             last_cleanup = Instant::now();
         }
 
+        let revision = ctrl.adapter_revision.load(Ordering::SeqCst);
+        if bound_revision != Some(revision) {
+            // Drop the old guard before registering events on any adapter again.
+            guard.set_tunnel_mode(false, &state);
+            drop(guard);
+            let selection = ctrl.adapters.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            let adapters = match select_active_adapters(&ndis, &state, &selection) {
+                Ok(adapters) => adapters,
+                Err(error) => {
+                    state.log(LogLevel::Warn, LogCategory::Interceptor, None, None, None,
+                        format!("Adapter selection failed: {error:#}"));
+                    Vec::new()
+                }
+            };
+            guard = AdaptersGuard { ndis: Arc::clone(&ndis), adapters, active_mode: false };
+            bound_revision = Some(revision);
+        }
         let enabled_now = ctrl.enabled.load(Ordering::Relaxed);
         let generation = ctrl.generation.load(Ordering::SeqCst);
         if runtime_generation.is_some_and(|g| g != generation) || !enabled_now {
@@ -483,10 +474,7 @@ fn run_ndisapi_loop(
             break;
         }
         if wait_res.0 == WAIT_OBJECT_0.0 + 1 {
-            // mode_event
-            unsafe {
-                let _ = ResetEvent(mode_handle);
-            }
+            // The auto-reset event has already been consumed by the wait.
             continue;
         }
         if !enabled_now {
@@ -497,6 +485,9 @@ fn run_ndisapi_loop(
         for ad in &guard.adapters {
             let ad_handle = ad.info.get_handle();
             loop {
+                if ctrl.generation.load(Ordering::SeqCst) != generation {
+                    break;
+                }
                 let mut read_req = EthMRequestMut::<BATCH_SIZE>::new(ad_handle);
                 for buf in buffers.iter_mut() {
                     let _ = read_req.push(buf);
@@ -525,7 +516,7 @@ fn run_ndisapi_loop(
                         &pending_tx,
                         ad_handle.0 as usize,
                         &log_throttle,
-                        ctrl.generation.load(Ordering::SeqCst),
+                        generation,
                     ) {
                         PacketDecision::PassThrough => {
                             if on_send {
@@ -842,6 +833,13 @@ fn run_pending_worker(
     tcp_sender: Arc<ArcSwapOption<Sender<InboundTcpPacket>>>,
     udp_sender: Arc<ArcSwapOption<tokio::sync::mpsc::Sender<InboundUdpPacket>>>,
 ) {
+    let reinject_current = |pkt: &PendingPacket| {
+        let _guard = ctrl.dispatch_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if ctrl.enabled.load(Ordering::SeqCst)
+            && ctrl.generation.load(Ordering::SeqCst) == pkt.generation {
+            reinject_packet(&ndis, pkt, &pkt.data, pkt.on_send);
+        }
+    };
     while let Ok(first) = pending_rx.recv() {
         let mut batch = vec![first];
         while batch.len() < 64 {
@@ -880,7 +878,7 @@ fn run_pending_worker(
                         log_ipv6_drop(owner, pkt.remote_ip, pkt.remote_port, &state, &log_throttle);
                         continue;
                     }
-                    reinject_packet(&ndis, &pkt, &pkt.data, true);
+                    reinject_current(&pkt);
                 }
                 continue;
             }
@@ -895,7 +893,7 @@ fn run_pending_worker(
                                 !is_dns_service(o) && o.action == RuleAction::Direct
                             })
                         {
-                            reinject_packet(&ndis, &pkt, &pkt.data, pkt.on_send);
+                            reinject_current(&pkt);
                         }
                         continue;
                     }
@@ -1048,7 +1046,15 @@ fn run_dns_worker(
     state: Arc<AppState>,
     ndis: Arc<SharedNdisapi>,
     rx: Receiver<(PendingPacket, Option<PortOwner>)>,
+    ctrl: Arc<InterceptorController>,
 ) {
+    let reinject_packet = |ndis: &SharedNdisapi, pkt: &PendingPacket, data: &[u8], on_send: bool| {
+        let _guard = ctrl.dispatch_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if ctrl.enabled.load(Ordering::SeqCst)
+            && ctrl.generation.load(Ordering::SeqCst) == pkt.generation {
+            inject_frame(ndis, pkt.adapter_handle_raw, data, on_send);
+        }
+    };
     use hickory_proto::op::{Message, MessageType, ResponseCode};
     use hickory_proto::rr::RecordType;
     let cache = dns::DnsCache::new(state.config.load().dns.cache_max_entries);
@@ -1173,6 +1179,16 @@ mod dns_attribution_tests {
             last_seen: Instant::now(),
         }
     }
+    #[test]
+    fn adapter_selection_matches_exact_name_or_guid_only() {
+        let name = r"\Device\{AABB-1234}";
+        assert!(adapter_selected(name, &[]));
+        assert!(adapter_selected(name, &[r"\device\{aabb-1234}".into()]));
+        assert!(adapter_selected(name, &["{aabb-1234}".into()]));
+        assert!(!adapter_selected(name, &["aabb".into()]));
+        assert!(!adapter_selected(name, &["{other}".into()]));
+    }
+
     #[test]
     fn ipv6_bypass_and_owner_decisions() {
         let public: Ipv6Addr = "2001:4860:4860::8888".parse().unwrap();

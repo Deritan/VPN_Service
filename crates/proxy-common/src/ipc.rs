@@ -10,6 +10,8 @@ pub enum IpcRequest {
     GetRules,
     UpdateRules { entries: Vec<RuleEntry>, inherit_children: bool },
     ListRunningProcesses,
+    ListAdapters,
+    UpdateAdapters { adapters: Vec<String> },
     RestartMihomo,
     PollLogs { since_seq: u64, limit: usize },
 }
@@ -22,6 +24,16 @@ pub enum IpcResponse {
     Logs(Vec<LogEntry>),
     Rules(RulesConfig),
     RunningProcesses(Vec<RunningProcess>),
+    Adapters(Vec<AdapterInfo>),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AdapterInfo {
+    pub device_name: String,
+    pub friendly_name: String,
+    pub description: String,
+    pub is_up: bool,
+    pub is_selected: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

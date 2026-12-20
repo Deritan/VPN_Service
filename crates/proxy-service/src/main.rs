@@ -7,6 +7,8 @@ use tracing_subscriber::EnvFilter;
 use windows::Win32::System::Console::SetConsoleCtrlHandler;
 use windows::core::BOOL;
 
+mod service_management;
+
 static CONSOLE_SHUTDOWN_STATE: OnceLock<Arc<AppState>> = OnceLock::new();
 
 unsafe extern "system" fn console_ctrl_handler(_ctrl_type: u32) -> BOOL {
@@ -16,24 +18,34 @@ unsafe extern "system" fn console_ctrl_handler(_ctrl_type: u32) -> BOOL {
     BOOL::from(true)
 }
 
-fn parse_args() -> (bool, PathBuf) {
+fn parse_args() -> Result<(bool, PathBuf, Option<&'static str>)> {
     let mut console = false;
-    let mut config_path = PathBuf::from("config.toml");
+    let mut command = None;
+    let mut config_path = std::env::current_exe()
+        .context("Не удалось определить путь к proxy-service.exe")?
+        .with_file_name("config.toml");
 
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--console" | "-c" => console = true,
+            "--install-service" | "--uninstall-service" | "--start-service" | "--stop-service" => {
+                anyhow::ensure!(command.is_none(), "Only one service command may be specified");
+                command = Some(match arg.as_str() {
+                    "--install-service" => "install",
+                    "--uninstall-service" => "uninstall",
+                    "--start-service" => "start",
+                    _ => "stop",
+                });
+            }
             "--config" => {
-                if let Some(p) = args.next() {
-                    config_path = PathBuf::from(p);
-                }
+                config_path = PathBuf::from(args.next().context("--config requires a path")?);
             }
             _ => {}
         }
     }
 
-    (console, config_path)
+    Ok((console, config_path, command))
 }
 
 fn load_or_default_config(path: &PathBuf) -> Result<AppConfig> {
@@ -55,7 +67,11 @@ fn main() -> Result<()> {
         )
         .init();
 
-    let (console, config_path) = parse_args();
+    let (console, config_path, command) = parse_args()?;
+    if let Some(command) = command {
+        anyhow::ensure!(!console, "Service commands cannot be combined with --console");
+        return service_management::manage(command, &config_path);
+    }
 
     if console {
         let config = load_or_default_config(&config_path)?;
