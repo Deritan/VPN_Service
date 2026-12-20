@@ -23,7 +23,7 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{
-    ERROR_NO_MORE_ITEMS, ERROR_SUCCESS,
+    ERROR_BUFFER_OVERFLOW, ERROR_NO_MORE_ITEMS, ERROR_SUCCESS,
 };
 use windows::Win32::NetworkManagement::IpHelper::{
     GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_DNS_SERVER, GAA_FLAG_SKIP_MULTICAST, GetAdaptersAddresses,
@@ -1279,9 +1279,14 @@ fn raw_reg_value_is_enabled(ty: REG_VALUE_TYPE, data: &[u8]) -> bool {
             .map(|c| u16::from_le_bytes([c[0], c[1]]))
             .take_while(|&c| c != 0)
             .collect();
-        let s = String::from_utf16_lossy(&units);
+        if data.len() % 2 != 0 {
+            return false;
+        }
+        let Ok(s) = String::from_utf16(&units) else {
+            return false;
+        };
         let t = s.trim();
-        !t.is_empty() && t != "0"
+        !t.is_empty() && !t.eq_ignore_ascii_case("false") && t.parse::<u64>().map_or(true, |n| n != 0)
     } else if ty == REG_BINARY {
         data.iter().any(|&b| b != 0)
     } else {
@@ -1293,20 +1298,25 @@ fn raw_reg_value_is_enabled(ty: REG_VALUE_TYPE, data: &[u8]) -> bool {
 fn list_active_adapters() -> Vec<(String, String)> {
     let mut out = Vec::new();
     let mut size: u32 = 16 * 1024;
-    let mut buf = vec![0u8; size as usize];
     let flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER;
-
-    let ret = unsafe {
-        GetAdaptersAddresses(
-            AF_INET.0 as u32,
-            flags,
-            None,
-            Some(buf.as_mut_ptr() as *mut IP_ADAPTER_ADDRESSES_LH),
-            &mut size,
-        )
-    };
-    if ret != 0 {
-        return out;
+    let mut buf;
+    let mut attempts = 0;
+    loop {
+        // The returned structures require pointer alignment.
+        buf = vec![0usize; (size as usize).div_ceil(std::mem::size_of::<usize>())];
+        let ret = unsafe {
+            GetAdaptersAddresses(
+                AF_INET.0 as u32, flags, None,
+                Some(buf.as_mut_ptr() as *mut IP_ADAPTER_ADDRESSES_LH), &mut size,
+            )
+        };
+        if ret == 0 {
+            break;
+        }
+        attempts += 1;
+        if ret != ERROR_BUFFER_OVERFLOW.0 || attempts >= 3 || size > 16 * 1024 * 1024 {
+            return out;
+        }
     }
 
     let mut cur = buf.as_ptr() as *const IP_ADAPTER_ADDRESSES_LH;
@@ -1339,6 +1349,26 @@ fn format_auto_doh_warning(guid: &str, friendly: &str, source: &str) -> String {
     )
 }
 
+// The interface tree can contain Doh/Doh6 and then a server address.
+fn find_doh_setting(path: &str, depth: usize) -> Option<String> {
+    let key = reg_open(path)?;
+    for value in ["AutoDoh", "DohFlags", "DohAutoFlags", "AutoDohFlags", "DohTemplate"] {
+        if let Some((ty, data)) = reg_query_raw(key.0, value)
+            && raw_reg_value_is_enabled(ty, &data)
+        {
+            return Some(format!("{value}@{path}"));
+        }
+    }
+    if depth > 0 {
+        for sub in reg_enum_subkeys(key.0) {
+            if let Some(found) = find_doh_setting(&format!(r"{path}\{sub}"), depth - 1) {
+                return Some(found);
+            }
+        }
+    }
+    None
+}
+
 /// Проверяет `DohInterfaceSettings`/`AutoDoh` в реестре Windows 11 для активных адаптеров.
 /// Возвращает текст предупреждения для лога/трея, если DoH/AutoDoH включён.
 pub fn detect_auto_doh_warning() -> Option<String> {
@@ -1356,41 +1386,8 @@ pub fn detect_auto_doh_warning() -> Option<String> {
 
     for (guid, friendly) in &targets {
         let adapter_path = format!(r"{PARAMS}\DohInterfaceSettings\{guid}");
-        let Some(adapter_key) = reg_open(&adapter_path) else {
-            continue;
-        };
-
-        for value in ["AutoDoh", "DohFlags", "DohAutoFlags", "AutoDohFlags"] {
-            if let Some((ty, data)) = reg_query_raw(adapter_key.0, value)
-                && raw_reg_value_is_enabled(ty, &data)
-            {
-                return Some(format_auto_doh_warning(guid, friendly, value));
-            }
-        }
-
-        for sub in reg_enum_subkeys(adapter_key.0) {
-            let sub_path = format!(r"{adapter_path}\{sub}");
-            let Some(sub_key) = reg_open(&sub_path) else {
-                continue;
-            };
-            for value in ["DohFlags", "AutoDoh"] {
-                if let Some((ty, data)) = reg_query_raw(sub_key.0, value)
-                    && raw_reg_value_is_enabled(ty, &data)
-                {
-                    return Some(format_auto_doh_warning(
-                        guid,
-                        friendly,
-                        &format!("{value}@{sub}"),
-                    ));
-                }
-            }
-            if reg_query_raw(sub_key.0, "DohTemplate").is_some() {
-                return Some(format_auto_doh_warning(
-                    guid,
-                    friendly,
-                    &format!("DohTemplate@{sub}"),
-                ));
-            }
+        if let Some(source) = find_doh_setting(&adapter_path, 2) {
+            return Some(format_auto_doh_warning(guid, friendly, &source));
         }
     }
 
@@ -1420,6 +1417,25 @@ mod tests {
     use hickory_proto::rr::{Name, RData, Record};
     use std::net::Ipv6Addr;
     use std::thread::JoinHandle;
+
+    #[test]
+    fn registry_status_parsing() {
+        let wide = |s: &str| s.encode_utf16().chain([0]).flat_map(u16::to_le_bytes).collect::<Vec<_>>();
+        for s in ["", "0", "00", " false ", "FALSE"] {
+            assert!(!raw_reg_value_is_enabled(REG_SZ, &wide(s)), "{s:?}");
+        }
+        for s in ["1", " https://dns.example/dns-query "] {
+            assert!(raw_reg_value_is_enabled(REG_SZ, &wide(s)), "{s:?}");
+        }
+        assert!(!raw_reg_value_is_enabled(REG_SZ, &[1]));
+        assert!(!raw_reg_value_is_enabled(REG_SZ, &[0, 0xd8]));
+        assert!(!raw_reg_value_is_enabled(REG_DWORD, &[1, 0, 0]));
+        assert!(!raw_reg_value_is_enabled(REG_DWORD, &0u32.to_le_bytes()));
+        assert!(raw_reg_value_is_enabled(REG_DWORD, &2u32.to_le_bytes()));
+        assert!(raw_reg_value_is_enabled(REG_QWORD, &1u64.to_le_bytes()));
+        assert!(!raw_reg_value_is_enabled(REG_BINARY, &[0, 0]));
+        assert!(raw_reg_value_is_enabled(REG_BINARY, &[0, 1]));
+    }
 
     fn make_query(domain: &str, qtype: RecordType, edns_payload: Option<u16>) -> Vec<u8> {
         let mut msg = Message::new(0x4242, MessageType::Query, OpCode::Query);

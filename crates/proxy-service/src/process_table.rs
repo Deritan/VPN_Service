@@ -14,8 +14,8 @@ use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
 };
 use windows::Win32::System::Threading::{
-    GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
-    PROCESS_NAME_FORMAT,
+    GetProcessTimes, OpenProcess, PROCESS_NAME_FORMAT, PROCESS_QUERY_LIMITED_INFORMATION,
+    QueryFullProcessImageNameW,
 };
 use windows::core::PWSTR;
 
@@ -130,6 +130,19 @@ impl ProcessTable {
         self.lookup_port(proto, local_port)
     }
 
+    pub fn classify_event_pid(
+        &self,
+        pid: u32,
+        config: &AppConfig,
+        mihomo_pid: Option<u32>,
+    ) -> Option<PortOwner> {
+        let snapshot = take_process_snapshot();
+        if !snapshot.contains_key(&pid) {
+            return None;
+        }
+        Some(self.classify_pid(pid, &snapshot, config, mihomo_pid))
+    }
+
     fn classify_pid(
         &self,
         pid: u32,
@@ -142,7 +155,9 @@ impl ProcessTable {
         let exe_name = meta.exe_name.clone();
 
         // 1. Loop prevention: сам mihomo.exe и его дочерние процессы всегда DIRECT
-        if is_descendant_of(pid, mihomo_pid, snapshot, &|p| self.get_proc_creation_time(p)) {
+        if is_descendant_of(pid, mihomo_pid, snapshot, &|p| {
+            self.get_proc_creation_time(p)
+        }) {
             return PortOwner {
                 pid,
                 exe_name,
@@ -214,11 +229,7 @@ impl ProcessTable {
         query_process_times(pid).unwrap_or(0)
     }
 
-    fn get_or_query_proc(
-        &self,
-        pid: u32,
-        snapshot: &HashMap<u32, (u32, String)>,
-    ) -> ProcMeta {
+    fn get_or_query_proc(&self, pid: u32, snapshot: &HashMap<u32, (u32, String)>) -> ProcMeta {
         if let Some(entry) = self.proc_cache.get(&pid) {
             return entry.0.clone();
         }
@@ -296,14 +307,12 @@ fn match_rules(meta: &ProcMeta, config: &AppConfig) -> Option<RuleAction> {
         }
         let matched = match entry.kind {
             RuleKind::ExeName => meta.exe_name == pattern,
-            RuleKind::ExePath => full_path_lower
-                .as_deref()
-                .is_some_and(|p| p == pattern),
+            RuleKind::ExePath => full_path_lower.as_deref().is_some_and(|p| p == pattern),
             RuleKind::Folder => {
                 let norm = pattern.trim_end_matches('\\');
-                full_path_lower
-                    .as_deref()
-                    .is_some_and(|p| p.starts_with(norm) && p.as_bytes().get(norm.len()) == Some(&b'\\'))
+                full_path_lower.as_deref().is_some_and(|p| {
+                    p.starts_with(norm) && p.as_bytes().get(norm.len()) == Some(&b'\\')
+                })
             }
         };
         if matched {
@@ -319,8 +328,7 @@ fn query_process_image_and_time(pid: u32) -> (Option<PathBuf>, u64) {
     }
 
     // Строго PROCESS_QUERY_LIMITED_INFORMATION для совместимости с защищёнными процессами и античитами
-    let Ok(handle) = (unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) })
-    else {
+    let Ok(handle) = (unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }) else {
         return (None, 0);
     };
     let _guard = HandleGuard(handle);
@@ -336,7 +344,9 @@ fn query_process_image_and_time(pid: u32) -> (Option<PathBuf>, u64) {
         )
         .is_ok()
         {
-            Some(PathBuf::from(String::from_utf16_lossy(&buf[..size as usize])))
+            Some(PathBuf::from(String::from_utf16_lossy(
+                &buf[..size as usize],
+            )))
         } else {
             None
         }
@@ -535,7 +545,11 @@ mod tests {
         snap.insert(200, (10, "game.exe".into()));
 
         // target=100, pid=101 (child of mihomo) -> true
-        assert!(is_descendant_of(101, Some(100), &snap, &|p| if p == 100 { 50 } else { 60 }));
+        assert!(is_descendant_of(101, Some(100), &snap, &|p| if p == 100 {
+            50
+        } else {
+            60
+        }));
         // pid=200 не потомок -> false
         assert!(!is_descendant_of(200, Some(100), &snap, &|_| 50));
     }

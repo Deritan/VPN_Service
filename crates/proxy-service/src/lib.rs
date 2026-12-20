@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::sync::Notify;
 
 pub mod dns;
+pub mod dns_etw;
 pub mod interceptor;
 pub mod mihomo;
 pub mod pipe_server;
@@ -22,6 +23,8 @@ pub struct AppState {
     pub logs: RingLogBuffer,
     pub mihomo: Arc<mihomo::MihomoManager>,
     pub process_table: Arc<process_table::ProcessTable>,
+    pub auto_doh_warning: std::sync::Mutex<Option<String>>,
+    pub dns_correlator: Arc<dns_etw::EtwDnsCorrelator>,
     pub interceptor: std::sync::OnceLock<Arc<interceptor::InterceptorController>>,
     pub shutdown: Notify,
 }
@@ -39,6 +42,8 @@ impl AppState {
             logs,
             mihomo,
             process_table,
+            auto_doh_warning: std::sync::Mutex::new(None),
+            dns_correlator: Arc::new(dns_etw::EtwDnsCorrelator::new()),
             interceptor: std::sync::OnceLock::new(),
             shutdown: Notify::new(),
         })
@@ -64,6 +69,25 @@ impl AppState {
         self.logs.push(level, category, pid, process, action, msg);
     }
 
+    pub fn refresh_auto_doh_warning(&self) {
+        let warning = dns::detect_auto_doh_warning();
+        if let Ok(mut current) = self.auto_doh_warning.lock() {
+            if *current != warning {
+                if let Some(message) = &warning {
+                    self.log(
+                        LogLevel::Warn,
+                        LogCategory::Dns,
+                        None,
+                        None,
+                        None,
+                        message.clone(),
+                    );
+                }
+                *current = warning;
+            }
+        }
+    }
+
     pub fn status(&self) -> ServiceStatus {
         let m = self.mihomo.snapshot();
         ServiceStatus {
@@ -73,7 +97,11 @@ impl AppState {
             mihomo_socks_port: m.socks_port,
             mihomo_restarts: m.restarts,
             last_error: m.last_error,
-            auto_doh_warning: None,
+            auto_doh_warning: self
+                .auto_doh_warning
+                .lock()
+                .ok()
+                .and_then(|warning| warning.clone()),
         }
     }
 }
@@ -90,6 +118,15 @@ pub async fn run_core(state: Arc<AppState>) -> Result<()> {
             state.config_path.display()
         ),
     );
+
+    let doh_state = Arc::clone(&state);
+    let doh_task = tokio::spawn(async move {
+        loop {
+            let state = Arc::clone(&doh_state);
+            let _ = tokio::task::spawn_blocking(move || state.refresh_auto_doh_warning()).await;
+            tokio::time::sleep(std::time::Duration::from_secs(15)).await;
+        }
+    });
 
     let mihomo_state = Arc::clone(&state);
     let mihomo_task = tokio::spawn(async move {
@@ -109,6 +146,21 @@ pub async fn run_core(state: Arc<AppState>) -> Result<()> {
             );
         }
     });
+
+    let dns_etw = match dns_etw::DnsEtwController::start(Arc::clone(&state.dns_correlator)) {
+        Ok(controller) => Some(controller),
+        Err(error) => {
+            state.log(
+                LogLevel::Error,
+                LogCategory::Dns,
+                None,
+                None,
+                None,
+                format!("DNS ETW недоступен; запросы Dnscache будут DIRECT: {error:#}"),
+            );
+            None
+        }
+    };
 
     match interceptor::InterceptorController::start(Arc::clone(&state)) {
         Ok(ctrl) => {
@@ -139,7 +191,11 @@ pub async fn run_core(state: Arc<AppState>) -> Result<()> {
     if let Some(ctrl) = state.interceptor.get() {
         ctrl.stop();
     }
+    if let Some(controller) = dns_etw {
+        controller.stop();
+    }
     state.mihomo.stop();
+    doh_task.abort();
     mihomo_task.abort();
     pipe_task.abort();
 

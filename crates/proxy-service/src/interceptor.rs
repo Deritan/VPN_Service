@@ -644,7 +644,9 @@ fn run_pending_worker(
                     Err(e) => {
                         let (pkt, owner) = e.into_inner();
                         if !pkt.on_send
-                            || dns_owner_action(owner.as_ref()) != Some(RuleAction::Proxy)
+                            || owner.as_ref().is_some_and(|o| {
+                                !is_dns_service(o) && o.action == RuleAction::Direct
+                            })
                         {
                             reinject_packet(&ndis, &pkt, &pkt.data, pkt.on_send);
                         }
@@ -669,13 +671,96 @@ fn run_pending_worker(
     }
 }
 
-// MVP-3B will replace this with attribution of the DNS Client service request.
+fn is_dns_service(owner: &PortOwner) -> bool {
+    owner.exe_name.eq_ignore_ascii_case("svchost.exe")
+        || owner.exe_name.eq_ignore_ascii_case("dnscache")
+}
+
+fn select_dns_owner(owners: impl IntoIterator<Item = PortOwner>) -> Option<(PortOwner, bool)> {
+    let mut selected = None;
+    let mut direct = false;
+    let mut proxy = false;
+    for owner in owners {
+        if owner.is_mihomo {
+            continue;
+        }
+        match owner.action {
+            RuleAction::Proxy => {
+                proxy = true;
+                selected = Some(owner);
+            }
+            RuleAction::Direct => {
+                direct = true;
+                if !proxy {
+                    selected = Some(owner);
+                }
+            }
+        }
+    }
+    selected.map(|owner| (owner, direct && proxy))
+}
+
 fn dns_owner_action(owner: Option<&PortOwner>) -> Option<RuleAction> {
     let owner = owner?;
-    if owner.is_mihomo || owner.exe_name.eq_ignore_ascii_case("svchost.exe") {
+    if owner.is_mihomo || is_dns_service(owner) {
         return None;
     }
     Some(owner.action)
+}
+
+fn resolve_dns_initiator(
+    state: &AppState,
+    info: &dns::DnsQueryInfo,
+    socket_owner: &PortOwner,
+) -> (PortOwner, &'static str, u128) {
+    if !is_dns_service(socket_owner) {
+        return (socket_owner.clone(), "direct_pid", 0);
+    }
+    let started = Instant::now();
+    let lookup = || {
+        let config = state.config.load();
+        let mihomo_pid = state.mihomo.snapshot().pid;
+        select_dns_owner(
+            state
+                .dns_correlator
+                .matching(&info.domain, info.qtype_u16, Duration::from_secs(2))
+                .into_iter()
+                .filter_map(|event| {
+                    state
+                        .process_table
+                        .classify_event_pid(event.pid, &config, mihomo_pid)
+                }),
+        )
+    };
+    if let Some((owner, coalesced)) = lookup() {
+        return (
+            owner,
+            if coalesced {
+                "coalesced->PROXY"
+            } else {
+                "etw_hit"
+            },
+            0,
+        );
+    }
+    let _ = state.dns_correlator.flush_rate_limited();
+    while started.elapsed() < Duration::from_millis(80) {
+        std::thread::sleep(Duration::from_millis(5));
+        if let Some((owner, coalesced)) = lookup() {
+            return (
+                owner,
+                if coalesced {
+                    "coalesced->PROXY"
+                } else {
+                    "etw_flush"
+                },
+                started.elapsed().as_millis(),
+            );
+        }
+    }
+    let mut fallback = socket_owner.clone();
+    fallback.action = RuleAction::Direct;
+    (fallback, "fallback", started.elapsed().as_millis())
 }
 
 fn run_dns_worker(
@@ -698,7 +783,6 @@ fn run_dns_worker(
         if pkt.on_send && owner.is_none() {
             continue;
         }
-        let action = dns_owner_action(owner.as_ref());
         let Some(layout) = dns::parse_udp_dns_frame(&pkt.data) else {
             if !pkt.on_send || dns_owner_action(owner.as_ref()) != Some(RuleAction::Proxy) {
                 reinject_packet(&ndis, &pkt, &pkt.data, pkt.on_send);
@@ -724,19 +808,31 @@ fn run_dns_worker(
             reinject_packet(&ndis, &pkt, &pkt.data, false);
             continue;
         }
-        if action != Some(RuleAction::Proxy) {
+        let Some(info) = dns::parse_query(payload) else {
+            if dns_owner_action(owner.as_ref()) != Some(RuleAction::Proxy) {
+                reinject_packet(&ndis, &pkt, &pkt.data, true);
+            }
+            continue;
+        };
+        let Some(socket_owner) = owner.as_ref() else {
+            continue;
+        };
+        let (initiator, source, flush_ms) = resolve_dns_initiator(&state, &info, socket_owner);
+        if initiator.action != RuleAction::Proxy {
+            state.log(if source == "fallback" { LogLevel::Warn } else { LogLevel::Info }, LogCategory::Dns,
+                Some(initiator.pid), Some(initiator.exe_name.clone()), Some("DIRECT".into()),
+                format!("[{}/{}] [DNS {}] [{}] -> DIRECT (source: {}, flush_ms: {}, cache_hit: false, ips: [])", initiator.exe_name, initiator.pid, info.qtype_name, info.domain, source, flush_ms));
             reinject_packet(&ndis, &pkt, &pkt.data, true);
             continue;
         }
-        let Some(info) = dns::parse_query(payload) else {
-            continue;
-        };
         cache.set_max_entries(state.config.load().dns.cache_max_entries);
+        let mut cache_hit = false;
         let response = if info.qtype == RecordType::AAAA || info.qtype == RecordType::HTTPS {
             dns::build_empty_response(&info, ResponseCode::NoError)
         } else if let Some(message) =
             cache.get(RuleAction::Proxy, &info.cache_key(), Instant::now())
         {
+            cache_hit = true;
             dns::build_response_from_cache(&info, &message)
         } else {
             let resolve = || -> anyhow::Result<Vec<u8>> {
@@ -768,10 +864,43 @@ fn run_dns_worker(
             };
             resolve().or_else(|_| dns::build_empty_response(&info, ResponseCode::ServFail))
         };
+        let ips = response
+            .as_ref()
+            .ok()
+            .and_then(|bytes| Message::from_vec(bytes).ok())
+            .map(|message| dns::extract_answer_ips(&message))
+            .unwrap_or_default();
+        state.log(LogLevel::Info, LogCategory::Dns, Some(initiator.pid), Some(initiator.exe_name.clone()), Some("PROXY".into()),
+            format!("[{}/{}] [DNS {}] [{}] -> PROXY (source: {}, flush_ms: {}, cache_hit: {}, ips: {:?})", initiator.exe_name, initiator.pid, info.qtype_name, info.domain, source, flush_ms, cache_hit, ips));
         if let Ok(frame) =
             response.and_then(|response| dns::build_dns_response_frame(&pkt.data, &response))
         {
             reinject_packet(&ndis, &pkt, &frame, false);
+        }
+    }
+}
+
+#[cfg(test)]
+mod dns_attribution_tests {
+    use super::*;
+    fn owner(pid: u32, action: RuleAction) -> PortOwner {
+        PortOwner {
+            pid,
+            exe_name: format!("{pid}.exe"),
+            action,
+            is_mihomo: false,
+            last_seen: Instant::now(),
+        }
+    }
+    #[test]
+    fn coalescing_selects_proxy_regardless_of_order() {
+        for owners in [
+            vec![owner(1, RuleAction::Direct), owner(2, RuleAction::Proxy)],
+            vec![owner(2, RuleAction::Proxy), owner(1, RuleAction::Direct)],
+        ] {
+            let (result, coalesced) = select_dns_owner(owners).unwrap();
+            assert_eq!(result.pid, 2);
+            assert!(coalesced);
         }
     }
 }

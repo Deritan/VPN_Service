@@ -146,6 +146,7 @@ fn process_request(req: IpcRequest, state: &AppState) -> IpcResponse {
                 Ok(new_cfg) => {
                     state.enabled.store(new_cfg.enabled, Ordering::Relaxed);
                     state.config.store(Arc::new(new_cfg));
+                    state.refresh_auto_doh_warning();
                     state.log(
                         LogLevel::Info,
                         LogCategory::Service,
