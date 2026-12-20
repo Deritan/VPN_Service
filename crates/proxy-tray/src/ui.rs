@@ -33,6 +33,7 @@ enum Command {
     Update(RulesConfig),
     Enabled(bool),
     Restart,
+    StopPortable,
     Adapters,
     SocksListeners,
     UpdateAdapters(Vec<String>),
@@ -117,6 +118,7 @@ fn worker(pipe_name: String, commands: Receiver<Command>, replies: Sender<Reply>
             Command::Restart => {
                 Reply::Action(client.restart_mihomo().map_err(|e| format!("{e:#}")))
             }
+            Command::StopPortable => Reply::Action(expect_ok(&client, IpcRequest::StopPortable)),
             Command::Adapters => Reply::Adapters(
                 request(&client, IpcRequest::ListAdapters).and_then(|response| match response {
                     IpcResponse::Adapters(adapters) => Ok(adapters),
@@ -1224,12 +1226,12 @@ impl eframe::App for ProxyUiApp {
                             None => "Неизвестно",
                         };
                         ui.label(format!("Состояние: {status}"));
-                        let mode = match (&self.system_status, self.status.is_some()) {
-                            (Some(WindowsServiceStatus::Running), true) => "Служба Windows (подключена)",
-                            (Some(WindowsServiceStatus::Running), false) => "Служба Windows (нет связи)",
-                            (Some(WindowsServiceStatus::Stopped | WindowsServiceStatus::NotInstalled), true) => "Вероятно portable (подключено)",
-                            (Some(_), false) => "Не запущено или нет связи",
-                            (None, _) => "Неизвестен",
+                        let mode = match (&self.system_status, &self.status) {
+                            (_, Some(status)) if status.portable => "Portable (подключено)",
+                            (_, Some(_)) => "Служба Windows (подключена)",
+                            (Some(WindowsServiceStatus::Running), None) => "Служба Windows (нет связи)",
+                            (Some(_), None) => "Не запущено или нет связи",
+                            (None, None) => "Неизвестен",
                         };
                         ui.label(format!("Режим: {mode}"));
                         if let Some(message) = &self.system_message { ui.add(egui::Label::new(message).wrap()); }
@@ -1252,6 +1254,9 @@ impl eframe::App for ProxyUiApp {
                                         self.send(Command::ServiceAction(args));
                                     }
                                 }
+                            }
+                            if ui.add_enabled(self.status.as_ref().is_some_and(|status| status.portable), egui::Button::new("Остановить портативно")).clicked() {
+                                self.send(Command::StopPortable);
                             }
                             if ui.add_enabled(!self.system_busy, egui::Button::new("Обновить статус")).clicked() {
                                 self.system_busy = true;

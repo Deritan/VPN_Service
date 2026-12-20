@@ -108,7 +108,13 @@ async fn handle_client(pipe: NamedPipeServer, state: Arc<AppState>) -> Result<()
             continue;
         }
 
+        let mut stop_portable = false;
         let response = match serde_json::from_str::<IpcRequest>(&line) {
+            Ok(IpcRequest::StopPortable) => {
+                let response = process_request(IpcRequest::StopPortable, &state);
+                stop_portable = matches!(response, IpcResponse::Ok);
+                response
+            }
             Ok(IpcRequest::RefreshSubscription) => match crate::subscription::refresh_subscription(&state).await {
                 Ok(()) => IpcResponse::Ok,
                 Err(error) => IpcResponse::Error(format!("Subscription refresh failed: {error:#}")),
@@ -119,8 +125,15 @@ async fn handle_client(pipe: NamedPipeServer, state: Arc<AppState>) -> Result<()
 
         let mut payload = serde_json::to_string(&response)?;
         payload.push('\n');
-        writer.write_all(payload.as_bytes()).await?;
-        writer.flush().await?;
+        let write_result = async {
+            writer.write_all(payload.as_bytes()).await?;
+            writer.flush().await
+        }.await;
+        if stop_portable {
+            state.shutdown.notify_one();
+            return write_result.context("Failed to send portable shutdown response");
+        }
+        write_result?;
     }
 
     Ok(())
@@ -130,6 +143,16 @@ async fn handle_client(pipe: NamedPipeServer, state: Arc<AppState>) -> Result<()
 mod tests {
     use super::*;
     use proxy_common::config::{RuleAction, RuleEntry, RuleKind};
+
+    #[test]
+    fn stop_portable_respects_runtime_mode() {
+        let portable = AppState::with_mode("config.toml".into(), AppConfig::default(), true);
+        let service = AppState::new("config.toml".into(), AppConfig::default());
+        assert!(matches!(process_request(IpcRequest::StopPortable, &portable), IpcResponse::Ok));
+        assert!(matches!(process_request(IpcRequest::StopPortable, &service), IpcResponse::Error(message) if message.contains("управление службой")));
+        assert!(portable.status().portable);
+        assert!(!service.status().portable);
+    }
 
     #[test]
     fn list_socks_listeners_reads_runtime_configuration() {
@@ -425,6 +448,11 @@ fn controller_info(config: &AppConfig, config_path: &Path) -> Result<ControllerI
 
 fn process_request(req: IpcRequest, state: &AppState) -> IpcResponse {
     match req {
+        IpcRequest::StopPortable => {
+            if state.portable { IpcResponse::Ok } else {
+                IpcResponse::Error("Остановка службы Windows выполняется через управление службой".into())
+            }
+        }
         IpcRequest::GetControllerInfo => match controller_info(&state.config.load(), &state.config_path) {
             Ok(info) => IpcResponse::ControllerInfo(info),
             Err(error) => IpcResponse::Error(format!("Controller info unavailable: {error:#}")),

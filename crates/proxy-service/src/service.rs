@@ -50,7 +50,7 @@ fn run_service_inner() -> Result<()> {
             SERVICE_NAME,
             move |control_event| match control_event {
                 ServiceControl::Stop | ServiceControl::Shutdown => {
-                    handler_state.shutdown.notify_waiters();
+                    handler_state.shutdown.notify_one();
                     ServiceControlHandlerResult::NoError
                 }
                 ServiceControl::Interrogate => ServiceControlHandlerResult::NoError,

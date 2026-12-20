@@ -135,6 +135,7 @@ async fn download(url: &str, user_agent: &str) -> Result<(String, Option<Subscri
 async fn test_candidate(cfg: &MihomoConfig, candidate: &Path) -> Result<()> {
     let home = cfg.working_dir.as_deref().or_else(|| cfg.config_path.parent()).context("Mihomo config has no parent")?;
     let mut command = tokio::process::Command::new(&cfg.exe_path);
+    command.creation_flags(0x0800_0000);
     command.arg("-t").arg("-d").arg(home).arg("-f").arg(candidate).current_dir(home)
         .stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).kill_on_drop(true);
     let status = tokio::time::timeout(TEST_TIMEOUT, command.status()).await.context("Mihomo candidate check timed out")?.context("Failed to run Mihomo candidate check")?;

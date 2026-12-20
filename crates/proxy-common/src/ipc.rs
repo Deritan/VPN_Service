@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum IpcRequest {
     GetStatus,
+    StopPortable,
     GetControllerInfo,
     GetSubscription,
     UpdateSubscriptionSettings { url: String, auto_update_hours: u32 },
@@ -100,6 +101,8 @@ pub struct RunningProcess {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ServiceStatus {
+    #[serde(default)]
+    pub portable: bool,
     pub enabled: bool,
     pub mihomo_running: bool,
     pub mihomo_pid: Option<u32>,
@@ -112,6 +115,16 @@ pub struct ServiceStatus {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stop_portable_ipc_roundtrip() {
+        let encoded = serde_json::to_string(&IpcRequest::StopPortable).unwrap();
+        assert!(matches!(serde_json::from_str::<IpcRequest>(&encoded).unwrap(), IpcRequest::StopPortable));
+        let mut value = serde_json::to_value(ServiceStatus::default()).unwrap();
+        value.as_object_mut().unwrap().remove("portable");
+        let status: ServiceStatus = serde_json::from_value(value).unwrap();
+        assert!(!status.portable);
+    }
 
     #[test]
     fn socks_listeners_ipc_roundtrip() {

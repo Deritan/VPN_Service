@@ -143,7 +143,8 @@ fn launch_elevated_inner(args: &str) -> io::Result<()> {
     let operation = wide(OsStr::new("runas"))?;
     let exe = wide(exe.as_os_str())?;
     let parameters = wide(&parameters)?;
-    let result = unsafe { ShellExecuteW(ptr::null_mut(), operation.as_ptr(), exe.as_ptr(), parameters.as_ptr(), ptr::null(), 1) } as isize;
+    let show = if args == "--console" { 0 } else { 1 }; // SW_HIDE / SW_SHOWNORMAL
+    let result = unsafe { ShellExecuteW(ptr::null_mut(), operation.as_ptr(), exe.as_ptr(), parameters.as_ptr(), ptr::null(), show) } as isize;
     if result <= 32 {
         return Err(io::Error::other(format!("ShellExecuteW failed with code {result}")));
     }

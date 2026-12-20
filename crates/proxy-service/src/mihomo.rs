@@ -4,6 +4,7 @@ use proxy_common::logging::{LogCategory, LogLevel};
 use proxy_common::ipc::SocksListenerInfo;
 use serde::Deserialize;
 use std::os::windows::io::AsRawHandle;
+use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
@@ -363,6 +364,7 @@ fn mihomo_command(cfg: &MihomoConfig, runtime_path: &Path) -> Result<Command> {
     let mut cmd = Command::new(&cfg.exe_path);
     cmd.arg("-d").arg(home).arg("-f").arg(runtime_path).current_dir(home);
     cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    cmd.creation_flags(0x0800_0000);
     Ok(cmd)
 }
 

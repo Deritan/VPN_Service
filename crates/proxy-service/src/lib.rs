@@ -22,6 +22,7 @@ pub mod udp;
 
 pub struct AppState {
     pub config_path: PathBuf,
+    pub portable: bool,
     pub config: ArcSwap<AppConfig>,
     pub config_update_lock: std::sync::Mutex<()>,
     pub enabled: AtomicBool,
@@ -38,6 +39,10 @@ pub struct AppState {
 
 impl AppState {
     pub fn new(config_path: PathBuf, config: AppConfig) -> Arc<Self> {
+        Self::with_mode(config_path, config, false)
+    }
+
+    pub fn with_mode(config_path: PathBuf, config: AppConfig, portable: bool) -> Arc<Self> {
         let domain_ip_cache = dns::DomainIpCache::new(config.dns.cache_max_entries);
         let enabled = AtomicBool::new(config.enabled);
         let logs = RingLogBuffer::new(2000);
@@ -45,6 +50,7 @@ impl AppState {
         let process_table = Arc::new(process_table::ProcessTable::new());
         Arc::new(Self {
             config_path,
+            portable,
             config: ArcSwap::from_pointee(config),
             config_update_lock: std::sync::Mutex::new(()),
             enabled,
@@ -102,6 +108,7 @@ impl AppState {
     pub fn status(&self) -> ServiceStatus {
         let m = self.mihomo.snapshot();
         ServiceStatus {
+            portable: self.portable,
             enabled: self.enabled.load(Ordering::Relaxed),
             mihomo_running: m.running,
             mihomo_pid: m.pid,

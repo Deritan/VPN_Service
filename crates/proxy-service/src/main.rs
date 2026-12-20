@@ -13,7 +13,7 @@ static CONSOLE_SHUTDOWN_STATE: OnceLock<Arc<AppState>> = OnceLock::new();
 
 unsafe extern "system" fn console_ctrl_handler(_ctrl_type: u32) -> BOOL {
     if let Some(state) = CONSOLE_SHUTDOWN_STATE.get() {
-        state.shutdown.notify_waiters();
+        state.shutdown.notify_one();
     }
     BOOL::from(true)
 }
@@ -75,7 +75,7 @@ fn main() -> Result<()> {
 
     if console {
         let config = load_or_default_config(&config_path)?;
-        let state = AppState::new(config_path, config);
+        let state = AppState::with_mode(config_path, config, true);
         let _ = CONSOLE_SHUTDOWN_STATE.set(Arc::clone(&state));
         unsafe {
             let _ = SetConsoleCtrlHandler(Some(console_ctrl_handler), true);
@@ -89,7 +89,7 @@ fn main() -> Result<()> {
             let shutdown_state = state.clone();
             tokio::spawn(async move {
                 if tokio::signal::ctrl_c().await.is_ok() {
-                    shutdown_state.shutdown.notify_waiters();
+                    shutdown_state.shutdown.notify_one();
                 }
             });
             run_core(state).await

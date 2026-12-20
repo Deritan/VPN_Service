@@ -1,7 +1,10 @@
+#![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
+
 use anyhow::Result;
 use muda::{Menu, MenuEvent, MenuItem};
 use proxy_common::DEFAULT_PIPE_NAME;
 use std::process::{Child, Command};
+use std::os::windows::process::CommandExt;
 use tray_icon::TrayIconBuilder;
 use windows::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, MSG, PM_REMOVE, PeekMessageW, TranslateMessage,
@@ -114,6 +117,7 @@ fn run_tray_loop(pipe_name: String) -> Result<()> {
                 .arg("--ui")
                 .arg("--pipe")
                 .arg(&pipe_name)
+                .creation_flags(0x0800_0000)
                 .spawn()
         {
             *child_slot = Some(child);
