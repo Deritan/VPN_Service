@@ -12,6 +12,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use crate::pipe_client::PipeClient;
 
+mod components;
 mod pipe_client;
 mod ui;
 mod windows_settings;

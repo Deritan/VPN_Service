@@ -1,0 +1,75 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install Inno Setup
+        shell: pwsh
+        run: |
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) {
+            choco install innosetup -y --no-progress
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          if (-not (Test-Path $iscc)) { throw 'Inno Setup compiler not found' }
+      - name: Build and test
+        shell: pwsh
+        run: |
+          cargo check --workspace --locked
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --workspace --locked
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo build --workspace --release --locked
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Package portable archive
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Path dist/VpnProxy/mihomo -Force | Out-Null
+          Copy-Item target/release/proxy-service.exe, target/release/proxy-tray.exe dist/VpnProxy/
+          Copy-Item config.example.toml dist/VpnProxy/config.toml
+          Copy-Item mihomo.example.yaml dist/VpnProxy/mihomo/config.yaml
+          Copy-Item LICENSE dist/VpnProxy/
+          Compress-Archive -Path dist/VpnProxy -DestinationPath dist/VpnProxy-win64.zip
+      - name: Build installer
+        shell: pwsh
+        run: |
+          $version = if ($env:GITHUB_REF_TYPE -eq 'tag') { $env:GITHUB_REF_NAME -replace '^v', '' } else { '0.3.0' }
+          if ($version -notmatch '^\d+\.\d+\.\d+(\.\d+)?$') { throw 'Installer version must be numeric (vMAJOR.MINOR.PATCH[.BUILD]).' }
+          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" "/DAppVersion=$version" installer/vpn-proxy.iss
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Calculate SHA-256 checksums
+        shell: pwsh
+        run: |
+          $installer = 'dist/VpnProxy-Setup-x64.exe'
+          if (-not (Test-Path $installer)) { throw 'Installer not found' }
+          '{0}  VpnProxy-Setup-x64.exe' -f (Get-FileHash -Algorithm SHA256 -LiteralPath $installer).Hash.ToLowerInvariant() | Set-Content -Encoding ascii dist/SHA256SUMS.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-release
+          path: |
+            dist/VpnProxy-Setup-x64.exe
+            dist/SHA256SUMS.txt
+          if-no-files-found: error
+      - uses: softprops/action-gh-release@v2
+        if: github.ref_type == 'tag'
+        with:
+          generate_release_notes: true
+          files: |
+            dist/VpnProxy-Setup-x64.exe
+            dist/SHA256SUMS.txt
+          fail_on_unmatched_files: true

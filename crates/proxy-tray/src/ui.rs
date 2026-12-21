@@ -1,4 +1,6 @@
+use crate::components::{self, Action as ComponentAction};
 use crate::windows_settings::{self, ServiceStatus as WindowsServiceStatus};
+use proxy_common::components::{ComponentActionResult, ComponentsStatus};
 use anyhow::Result;
 use eframe::egui;
 use proxy_common::config::{RuleAction, RuleEntry, RuleKind, RulesConfig};
@@ -60,6 +62,9 @@ enum Reply {
     Subscription(Result<SubscriptionStatus, String>),
     SubscriptionSaved(SubscriptionForm, Result<(), String>),
     SubscriptionRefreshed(Option<SubscriptionForm>, Result<(), String>),
+    ComponentsStatus(Result<ComponentsStatus, String>),
+    ComponentUpdates([Result<String, String>; 4]),
+    ComponentAction(Result<ComponentActionResult, String>),
 }
 
 fn request(client: &PipeClient, request: IpcRequest) -> Result<IpcResponse, String> {
@@ -309,6 +314,14 @@ struct ProxyUiApp {
     controller_info: Option<ControllerInfo>,
     controller_error: Option<String>,
     key_copied_at: Option<Instant>,
+    components_status: Option<ComponentsStatus>,
+    components_error: Option<String>,
+    components_loading: bool,
+    components_refresh_pending: bool,
+    component_updates: Option<[Result<String, String>; 4]>,
+    updates_loading: bool,
+    component_busy: Option<&'static str>,
+    component_result: Option<Result<ComponentActionResult, String>>,
 }
 impl ProxyUiApp {
     fn new(pipe_name: String) -> Self {
@@ -375,6 +388,14 @@ impl ProxyUiApp {
             controller_info: None,
             controller_error: None,
             key_copied_at: None,
+            components_status: None,
+            components_error: None,
+            components_loading: false,
+            components_refresh_pending: false,
+            component_updates: None,
+            updates_loading: false,
+            component_busy: None,
+            component_result: None,
         }
     }
     fn send(&self, command: Command) {
@@ -407,8 +428,136 @@ impl ProxyUiApp {
             ctx.request_repaint();
         });
     }
-    fn open_settings(&mut self) {
+    fn refresh_components(&mut self, ctx: egui::Context) {
+        if self.components_loading { return; }
+        self.components_loading = true;
+        let replies = self.reply_sender.clone();
+        std::thread::spawn(move || {
+            let _ = replies.send(Reply::ComponentsStatus(components::local_status()));
+            ctx.request_repaint();
+        });
+    }
+    fn check_component_updates(&mut self, ctx: egui::Context) {
+        self.updates_loading = true;
+        let replies = self.reply_sender.clone();
+        std::thread::spawn(move || {
+            let _ = replies.send(Reply::ComponentUpdates(components::check_updates()));
+            ctx.request_repaint();
+        });
+    }
+    fn component_action(&mut self, action: ComponentAction, label: &'static str, ctx: egui::Context) {
+        self.component_busy = Some(label);
+        self.component_result = None;
+        let replies = self.reply_sender.clone();
+        std::thread::spawn(move || {
+            let _ = replies.send(Reply::ComponentAction(components::run_action(action)));
+            ctx.request_repaint();
+        });
+    }
+    fn show_components(&mut self, ui: &mut egui::Ui) {
+        ui.heading("Компоненты");
+        ui.horizontal_wrapped(|ui| {
+            if ui.add_enabled(!self.components_loading, egui::Button::new("Обновить статусы")).clicked() {
+                self.refresh_components(ui.ctx().clone());
+            }
+            if ui.add_enabled(!self.updates_loading, egui::Button::new("Проверить обновления")).clicked() {
+                self.check_component_updates(ui.ctx().clone());
+            }
+            if self.components_loading || self.updates_loading { ui.spinner(); }
+        });
+        if let Some(error) = &self.components_error { notice(ui, format!("Ошибка чтения статусов: {error}"), false); }
+        ui.horizontal_wrapped(|ui| {
+            ui.strong("VPN Service (приложение)");
+            ui.label(format!("Текущая: {}", env!("CARGO_PKG_VERSION")));
+            if let Some(updates) = &self.component_updates {
+                match &updates[3] {
+                    Ok(remote) => {
+                        let text = format!("Доступна: {remote}");
+                        if components::update_available(Some(env!("CARGO_PKG_VERSION")), remote) {
+                            ui.colored_label(egui::Color32::from_rgb(30, 150, 80), text);
+                        } else { ui.label(text); }
+                    }
+                    Err(error) => { ui.add(egui::Label::new(format!("Ошибка проверки: {error}")).wrap()); }
+                }
+            }
+            let update_available = self.component_updates.as_ref().and_then(|updates| updates[3].as_ref().ok())
+                .is_some_and(|remote| components::update_available(Some(env!("CARGO_PKG_VERSION")), remote));
+            let mut button = egui::Button::new("Обновить приложение");
+            if update_available { button = button.fill(egui::Color32::from_rgb(30, 150, 80)); }
+            if ui.add_enabled(self.component_busy.is_none(), button).clicked() {
+                self.component_action(ComponentAction::UpdateApp, "Обновление приложения...", ui.ctx().clone());
+            }
+        });
+        if let Some(status) = self.components_status.clone() {
+            let states = [&status.winpkfilter, &status.mihomo, &status.external_ui];
+            for (i, state) in states.into_iter().enumerate() {
+                let name = ["WinpkFilter (ndisrd.sys)", "Mihomo (mihomo.exe)", "Веб-панель (metacubexd)"][i];
+                ui.horizontal_wrapped(|ui| {
+                    ui.strong(name);
+                    ui.label(if state.installed { "Установлен" } else { "Не установлен" });
+                    let version = state.version.as_deref().unwrap_or(if i == 2 && state.installed { "установлена вручную" } else { "неизвестна" });
+                    ui.label(format!("Текущая: {version}"));
+                    if let Some(updates) = &self.component_updates {
+                        match &updates[i] {
+                            Ok(remote) => {
+                                let text = format!("Доступна: {remote}");
+                                if state.installed && components::update_available(state.version.as_deref(), remote) {
+                                    ui.colored_label(egui::Color32::from_rgb(30, 150, 80), text);
+                                } else { ui.label(text); }
+                            }
+                            Err(error) => { ui.add(egui::Label::new(format!("Ошибка проверки: {error}")).wrap()); }
+                        }
+                    }
+                    let label = if state.installed { "Обновить" } else if i == 0 { "Установить" } else { "Скачать" };
+                    if ui.add_enabled(self.component_busy.is_none(), egui::Button::new(label)).clicked() {
+                        let (action, progress) = match (i, state.installed) {
+                            (0, true) => (ComponentAction::InstallWinpkfilter, "Обновление WinpkFilter..."),
+                            (0, false) => (ComponentAction::InstallWinpkfilter, "Установка WinpkFilter..."),
+                            (1, true) => (ComponentAction::InstallMihomo, "Обновление Mihomo..."),
+                            (1, false) => (ComponentAction::InstallMihomo, "Установка Mihomo..."),
+                            (2, true) => (ComponentAction::InstallUi, "Обновление веб-панели..."),
+                            _ => (ComponentAction::InstallUi, "Установка веб-панели..."),
+                        };
+                        self.component_action(action, progress, ui.ctx().clone());
+                    }
+                    if i == 0 && ui.add_enabled(state.installed && self.component_busy.is_none(), egui::Button::new("Удалить")).clicked() {
+                        self.component_action(ComponentAction::UninstallWinpkfilter, "Удаление WinpkFilter...", ui.ctx().clone());
+                    }
+                });
+                if let Some(details) = &state.details { ui.add(egui::Label::new(details).wrap()); }
+            }
+        }
+        if self.components_status.is_none() {
+            if let Some(updates) = &self.component_updates {
+                for (name, result) in ["WinpkFilter", "Mihomo", "metacubexd"].into_iter().zip(updates) {
+                    match result {
+                        Ok(version) => { ui.label(format!("{name}: {version}")); }
+                        Err(error) => { ui.add(egui::Label::new(format!("{name}: ошибка проверки: {error}")).wrap()); }
+                    }
+                }
+            }
+        }
+        if let Some(progress) = self.component_busy { ui.horizontal(|ui| { ui.spinner(); ui.label(progress); }); }
+        if let Some(result) = &self.component_result {
+            match result {
+                Ok(result) => {
+                    if result.ok {
+                        let color = if ui.visuals().dark_mode { egui::Color32::from_rgb(30, 75, 45) } else { egui::Color32::from_rgb(225, 245, 230) };
+                        egui::Frame::default().fill(color).inner_margin(egui::Margin::same(8)).show(ui, |ui| {
+                            ui.set_min_width(ui.available_width());
+                            ui.add(egui::Label::new(components::format_result(result)).wrap());
+                        });
+                    } else { notice(ui, components::format_result(result), false); }
+                    if result.reboot_required { notice(ui, "Для завершения установки или удаления драйвера необходимо перезагрузить Windows.", true); }
+                }
+                Err(error) if error == "Операция отменена пользователем" => { ui.add(egui::Label::new(error).wrap()); }
+                Err(error) => notice(ui, error.clone(), false),
+            }
+        }
+    }
+    fn open_settings(&mut self, ctx: egui::Context) {
         self.tab = Tab::Settings;
+        self.refresh_components(ctx);
         if self.status.is_some() { self.send(Command::ControllerInfo); self.load_subscription(); }
         if !self.adapters_dirty && !self.adapters_loading && !self.adapters_applying {
             self.adapters_loading = true;
@@ -593,6 +742,20 @@ impl ProxyUiApp {
                     self.subscription_error = result.err().map(|e| format!("Ошибка обновления подписки: {e}"));
                     self.load_subscription();
                     self.send(Command::Status);
+                }
+                Reply::ComponentsStatus(result) => {
+                    self.components_loading = false;
+                    match result {
+                        Ok(status) => { self.components_status = Some(status); self.components_error = None; }
+                        Err(error) => { self.components_status = None; self.components_error = Some(error); }
+                    }
+                }
+                Reply::ComponentUpdates(result) => { self.updates_loading = false; self.component_updates = Some(result); }
+                Reply::ComponentAction(result) => {
+                    self.component_busy = None;
+                    self.component_result = Some(result);
+                    self.components_refresh_pending = true;
+                    if self.status.is_some() { self.send(Command::ControllerInfo); self.send(Command::Status); }
                 }
                 Reply::Action(Ok(())) => self.error = None,
                 Reply::Rules(Err(e)) => self.rules_error = Some(e),
@@ -967,6 +1130,10 @@ mod tests {
 impl eframe::App for ProxyUiApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.receive();
+        if self.components_refresh_pending && !self.components_loading {
+            self.components_refresh_pending = false;
+            self.refresh_components(ui.ctx().clone());
+        }
         if self
             .system_refresh_at
             .is_some_and(|at| Instant::now() >= at)
@@ -1026,7 +1193,7 @@ impl eframe::App for ProxyUiApp {
                         self.send(Command::Restart);
                     }
                     if ui.button("Настройки").clicked() {
-                        self.open_settings();
+                        self.open_settings(ui.ctx().clone());
                     }
                 });
                 if let Some(e) = &status.last_error {
@@ -1039,7 +1206,7 @@ impl eframe::App for ProxyUiApp {
                 ui.horizontal_wrapped(|ui| {
                     ui.label("Служба не запущена");
                     if ui.button("Настройки").clicked() {
-                        self.open_settings();
+                        self.open_settings(ui.ctx().clone());
                     }
                 });
             }
@@ -1050,7 +1217,7 @@ impl eframe::App for ProxyUiApp {
             ui.horizontal(|ui| {
                 ui.selectable_value(&mut self.tab, Tab::Applications, "Приложения (Whitelist)");
                 if ui.selectable_value(&mut self.tab, Tab::Settings, "Настройки").clicked() {
-                    self.open_settings();
+                    self.open_settings(ui.ctx().clone());
                 }
                 ui.selectable_value(&mut self.tab, Tab::Logs, "Логи");
             });
@@ -1218,6 +1385,8 @@ impl eframe::App for ProxyUiApp {
                 }
                 Tab::Settings => {
                     egui::ScrollArea::vertical().show(ui, |ui| {
+                        self.show_components(ui);
+                        ui.separator();
                         ui.heading("Режим работы и служба Windows (VpnProxyRouter)");
                         let status = match &self.system_status {
                             Some(WindowsServiceStatus::NotInstalled) => "Не установлена",

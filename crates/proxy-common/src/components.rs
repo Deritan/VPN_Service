@@ -115,8 +115,11 @@ pub fn parse_checksums(text: &str, filename: &str) -> Option<String> {
     found
 }
 
+pub const APP_REPOSITORY: &str = "Deritan/VPN_Service";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReleaseComponent {
+    App,
     WinpkFilter,
     Mihomo,
     ExternalUi,
@@ -143,6 +146,8 @@ pub fn select_release_asset(release: &Value, component: ReleaseComponent) -> Opt
         assets.iter().find_map(|asset| {
             let name = asset.get("name")?.as_str()?;
             let matches = match component {
+                ReleaseComponent::App if fallback => name.starts_with("VpnProxy-Setup-") && name.ends_with(".exe"),
+                ReleaseComponent::App => name == "VpnProxy-Setup-x64.exe",
                 ReleaseComponent::WinpkFilter => {
                     (name.contains("Windows.Packet.Filter")
                         || name.contains("Windows Packet Filter"))
@@ -185,7 +190,7 @@ pub fn select_release_asset(release: &Value, component: ReleaseComponent) -> Opt
         })
     };
     find(false).or_else(|| {
-        (component == ReleaseComponent::Mihomo)
+        matches!(component, ReleaseComponent::Mihomo | ReleaseComponent::App)
             .then(|| find(true))
             .flatten()
     })
@@ -456,6 +461,17 @@ mod tests {
         );
         a["digest"] = json!("sha256:bad");
         assert!(select_release_asset(&release(json!([a])), ReleaseComponent::ExternalUi).is_none());
+    }
+    #[test]
+    fn selects_app_installer_and_checksums() {
+        let mut installer = asset("VpnProxy-Setup-x64.exe");
+        installer["digest"] = json!(format!("sha256:{}", "A".repeat(64)));
+        let selected = select_release_asset(&release(json!([asset("VpnProxy-Setup-other.exe"), installer])), ReleaseComponent::App).unwrap();
+        assert_eq!(selected.name, "VpnProxy-Setup-x64.exe");
+        assert_eq!(selected.sha256, Some("a".repeat(64)));
+        let selected = select_release_asset(&release(json!([asset("VpnProxy-Setup-x64.exe")])), ReleaseComponent::App).unwrap();
+        assert_eq!(selected.sha256, None);
+        assert_eq!(parse_checksums(&format!("{}  {}\n", "b".repeat(64), selected.name), &selected.name), Some("b".repeat(64)));
     }
     #[test]
     fn resolves_relative_paths() {

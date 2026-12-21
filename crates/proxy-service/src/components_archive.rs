@@ -149,14 +149,14 @@ pub(crate) fn install_winpkfilter(bytes: &[u8]) -> Result<bool> {
 }
 
 /// Uninstalls WinpkFilter using its MSI product code discovered from installed products.
-pub(crate) fn uninstall_winpkfilter() -> Result<()> {
+pub(crate) fn uninstall_winpkfilter() -> Result<bool> {
     let state = proxy_common::components::components_status(&proxy_common::config::AppConfig::default().mihomo, Path::new("config.toml")).winpkfilter;
     let product = state.product_code.context("WinpkFilter MSI product code was not found")?;
     ensure!(proxy_common::components::valid_guid(&product), "invalid WinpkFilter product code");
     let status = Command::new("msiexec.exe").args(["/x", &product, "/passive", "/norestart"]).status().context("failed to launch WinpkFilter uninstaller")?;
     let code = status.code().context("msiexec terminated without an exit code")?;
     ensure!(matches!(code, 0 | 1641 | 3010), "msiexec uninstall failed with exit code {code}");
-    Ok(())
+    Ok(code == 1641 || code == 3010)
 }
 
 /// Installs the validated Mihomo executable at `mihomo.exe_path`. 

@@ -10,7 +10,11 @@ anyhow.workspace = true
 tracing.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-windows = { workspace = true, features = ["Win32_UI_WindowsAndMessaging", "Win32_System_Time"] }
+reqwest.workspace = true
+tokio.workspace = true
+semver.workspace = true
+tempfile = "3"
+windows = { workspace = true, features = ["Win32_UI_WindowsAndMessaging", "Win32_System_Time", "Win32_UI_Shell"] }
 tray-icon.workspace = true
 muda.workspace = true
 eframe.workspace = true
