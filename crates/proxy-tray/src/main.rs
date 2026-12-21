@@ -61,7 +61,7 @@ fn run_tray_loop(pipe_name: String) -> Result<()> {
     let menu = Menu::new();
     let item_open = MenuItem::new("Открыть настройки и логи", true, None);
     let item_toggle = MenuItem::new("Включить / Выключить прокси", true, None);
-    let item_dashboard = MenuItem::new("Открыть Zashboard", true, None);
+    let item_dashboard = MenuItem::new("Открыть веб-панель", true, None);
     let item_quit = MenuItem::new("Выход", true, None);
 
     menu.append(&item_open)?;

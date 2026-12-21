@@ -9,6 +9,10 @@ thiserror.workspace = true
 serde.workspace = true
 toml.workspace = true
 url = "2"
+serde_json.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+winreg = "0.55"
 
 [dev-dependencies]
 serde_json.workspace = true

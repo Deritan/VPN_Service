@@ -1008,9 +1008,9 @@ impl eframe::App for ProxyUiApp {
                         status.mihomo_restarts
                     ));
                     let info = self.controller_info.as_ref();
-                    if ui.add_enabled(info.is_some_and(|i| i.ui_installed && !i.ui_url.is_empty()), egui::Button::new("Zashboard")).clicked() {
+                    if ui.add_enabled(info.is_some_and(|i| i.ui_installed && !i.ui_url.is_empty()), egui::Button::new("Веб-панель")).clicked() {
                         if let Some(info) = info {
-                            if let Err(e) = windows_settings::open_url(&info.ui_url) { self.error = Some(format!("Не удалось открыть Zashboard: {e}")); }
+                            if let Err(e) = windows_settings::open_url(&info.ui_url) { self.error = Some(format!("Не удалось открыть веб-панель: {e}")); }
                         }
                     }
                     if ui.add_enabled(info.is_some_and(|i| !i.secret.is_empty()), egui::Button::new("Копировать ключ")).clicked() {
@@ -1323,11 +1323,11 @@ impl eframe::App for ProxyUiApp {
                             if self.connection_error.as_deref() != Some(error.as_str()) { notice(ui, error.clone(), false); }
                         }
                         ui.separator();
-                        ui.heading("Zashboard");
+                        ui.heading("Веб-панель");
                         if let Some(info) = &self.controller_info {
                             ui.label(format!("Controller: {}", info.controller_url));
                             if !info.ui_installed {
-                                notice(ui, format!("Zashboard не установлен. Распакуйте dist.zip в каталог {}, чтобы файл index.html находился непосредственно в этом каталоге.", info.ui_dir), true);
+                                notice(ui, format!("Веб-панель не установлена. Распакуйте compressed-dist.tgz от metacubexd в каталог {}, чтобы файл index.html находился непосредственно в этом каталоге.", info.ui_dir), true);
                             }
                         } else if let Some(error) = &self.controller_error {
                             notice(ui, format!("Ошибка контроллера: {error}"), false);
