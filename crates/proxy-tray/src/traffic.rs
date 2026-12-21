@@ -62,6 +62,7 @@ pub fn format_speed(bytes_per_sec: u64) -> String {
 }
 
 /// Formats an accumulated volume over the graph window.
+#[allow(dead_code)]
 pub fn format_bytes(bytes: u64) -> String {
     let value = bytes as f64;
     if value < KIB {
@@ -141,7 +142,9 @@ pub struct TrafficSnapshot {
     pub current: TrafficPoint,
     pub peak_down: u64,
     pub peak_up: u64,
+    #[allow(dead_code)]
     pub total_down: u64,
+    #[allow(dead_code)]
     pub total_up: u64,
 }
 
@@ -412,15 +415,12 @@ fn paint_mono(
 
 /// Draws the compact btop/Mechanoonna-style `net` traffic card.
 pub fn show_net_card(ui: &mut egui::Ui, snapshot: &TrafficSnapshot) {
-    const CARD_HEIGHT: f32 = 250.0;
     const BAR_W: f32 = 4.0;
     const BAR_GAP: f32 = 2.0;
     const BRICK_H: f32 = 3.0;
     const BRICK_GAP: f32 = 1.0;
 
-    let width = ui.available_width();
-    let (rect, response) = ui.allocate_exact_size(egui::vec2(width, CARD_HEIGHT), egui::Sense::hover());
-    response.on_hover_text(format!("RX: {}   TX: {}", format_bytes(snapshot.total_down), format_bytes(snapshot.total_up)));
+    let (rect, _) = ui.allocate_exact_size(ui.available_size(), egui::Sense::hover());
     let painter = ui.painter_at(rect);
     let corner = egui::CornerRadius::same(2);
     painter.rect_filled(rect, corner, theme::BG_EXTREME);

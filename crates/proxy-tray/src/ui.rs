@@ -316,6 +316,7 @@ struct ProxyUiApp {
     rules_submitted: Option<RulesConfig>,
     listeners: Vec<SocksListenerInfo>,
     domain_editor: Option<usize>,
+    path_editor: Option<usize>,
     domain_input: String,
     processes: Vec<RunningProcess>,
     process_filter: String,
@@ -391,6 +392,7 @@ impl ProxyUiApp {
             rules_submitted: None,
             listeners: Vec::new(),
             domain_editor: None,
+            path_editor: None,
             domain_input: String::new(),
             processes: Vec::new(),
             process_filter: String::new(),
@@ -738,6 +740,7 @@ impl ProxyUiApp {
                         self.rules = Some(rules.clone());
                         self.rules_baseline = Some(rules);
                         self.domain_editor = None;
+                        self.path_editor = None;
                         self.domain_input.clear();
                     }
                 }
@@ -905,6 +908,19 @@ fn rules_dirty(current: Option<&RulesConfig>, baseline: Option<&RulesConfig>) ->
         (None, _) => false,
         (Some(_), None) => true,
     }
+}
+
+fn truncate_path_left(path: &str, fits: impl Fn(&str) -> bool) -> String {
+    if fits(path) {
+        return path.to_owned();
+    }
+    for (index, _) in path.char_indices().skip(1) {
+        let candidate = format!("…{}", &path[index..]);
+        if fits(&candidate) {
+            return candidate;
+        }
+    }
+    if fits("…") { "…".to_owned() } else { String::new() }
 }
 
 fn add_domains(domains: &mut Vec<String>, input: &str) {
@@ -1196,13 +1212,15 @@ fn show_title_bar(ui: &mut egui::Ui) {
                 let center = egui::pos2(bar_rect.left() + 6.0, bar_rect.center().y);
                 let icon_rect = egui::Rect::from_center_size(center, egui::vec2(18.0, 18.0));
                 icon::paint_mini_icon(ui.painter(), icon_rect);
-                ui.painter().text(
-                    egui::pos2(icon_rect.right() + 10.0, center.y),
-                    egui::Align2::LEFT_CENTER,
-                    "KESTREL",
-                    egui::FontId::monospace(12.0),
-                    theme::ACCENT,
+                let galley = ui.painter().layout_no_wrap(
+                    "KESTREL".to_owned(), egui::FontId::monospace(12.0), theme::ACCENT,
                 );
+                let text_y = if galley.mesh_bounds.is_positive() {
+                    center.y - galley.mesh_bounds.center().y
+                } else {
+                    center.y - galley.size().y / 2.0
+                };
+                ui.painter().galley(egui::pos2(icon_rect.right() + 10.0, text_y), galley, theme::ACCENT);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let close = title_bar_button(ui, TitleBarButtonKind::Close, is_maximized);
                     let maximize = title_bar_button(ui, TitleBarButtonKind::Maximize, is_maximized);
@@ -1377,6 +1395,15 @@ fn set_process_rule(rules: &mut RulesConfig, process: &RunningProcess, selected:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn truncates_paths_from_left_on_character_boundaries() {
+        let fits = |s: &str| s.chars().count() <= 12;
+        assert_eq!(truncate_path_left(r"C:\app.exe", fits), r"C:\app.exe");
+        assert_eq!(truncate_path_left(r"C:\Apps\app.exe", fits), "…pps\\app.exe");
+        assert_eq!(truncate_path_left(r"C:\Программы\игра.exe", fits), "…мы\\игра.exe");
+        assert_eq!(truncate_path_left("абв", |s| s.chars().count() <= 1), "…");
+    }
 
     #[test]
     fn domain_input_normalizes_and_deduplicates() {
@@ -1640,10 +1667,12 @@ impl eframe::App for ProxyUiApp {
         show_title_bar(ui);
 
         egui::Panel::top("top_nav")
+            .show_separator_line(false)
             .frame(
                 egui::Frame::default()
                     .fill(theme::BG_MAIN)
-                    .inner_margin(egui::Margin::symmetric(8, 6)),
+                    .stroke(egui::Stroke::NONE)
+                    .inner_margin(egui::Margin { left: 8, right: 8, top: 6, bottom: 0 }),
             )
             .show(ui, |ui| {
                 egui::Frame::default()
@@ -1774,26 +1803,52 @@ impl eframe::App for ProxyUiApp {
 
             match self.tab {
                 Tab::Applications => {
-                    let row_height = 250.0;
-                    let row_width = ui.available_width();
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 8.0;
-                        let rules_width = (row_width - 8.0) * 0.73;
-                        ui.allocate_ui_with_layout(egui::vec2(rules_width, row_height), egui::Layout::top_down(egui::Align::Min), |ui| {
-                    section_card_sized(ui, "Правила", 226.0, |ui| {
+                    let (row, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 250.0), egui::Sense::hover());
+                    let split = row.left() + (row.width() - 8.0) * 0.72;
+                    let rules_rect = egui::Rect::from_min_max(row.min, egui::pos2(split, row.bottom()));
+                    let net_rect = egui::Rect::from_min_max(egui::pos2(split + 8.0, row.top()), row.max);
+                    ui.scope_builder(egui::UiBuilder::new().max_rect(rules_rect), |ui| {
+                    egui::Frame::default()
+                        .fill(theme::BG_SURFACE)
+                        .stroke(egui::Stroke::new(1.0, theme::BORDER_SUBTLE))
+                        .corner_radius(egui::CornerRadius::same(2))
+                        .outer_margin(egui::Margin::ZERO)
+                        .inner_margin(egui::Margin::same(10))
+                        .show(ui, |ui| {
+                        ui.set_min_size(ui.available_size());
+                        ui.label(egui::RichText::new("Правила").strong().size(16.5).color(theme::ACCENT));
+                        ui.add_space(4.0);
                         if let Some(rules) = &mut self.rules {
                             let mut remove = None;
+                            let footer_height = ui.spacing().interact_size.y.max(25.0);
+                            let scroll_height = (ui.available_height() - footer_height - 2.0 * ui.spacing().item_spacing.y).max(40.0);
                             egui::ScrollArea::vertical()
                                 .id_salt("rules")
                                 .auto_shrink([false, false])
-                                .max_height(150.0)
+                                .min_scrolled_height(scroll_height)
+                                .max_height(scroll_height)
                                 .show(ui, |ui| {
                                     ui.set_min_width(ui.available_width());
-                                    let pattern_width = (ui.available_width() * 0.36).clamp(320.0, 420.0);
+                                    let pattern_width = 230.0;
                                     for (i, rule) in rules.entries.iter_mut().enumerate() {
                                         ui.horizontal_wrapped(|ui| {
-                                            ui.label(egui::RichText::new(format!("{:?}", rule.kind)).color(theme::FG_MUTED));
-                                            ui.add(egui::TextEdit::singleline(&mut rule.pattern).desired_width(pattern_width));
+                                            if self.path_editor == Some(i) {
+                                                let id = ui.make_persistent_id(("rule_path", i));
+                                                let response = ui.add(egui::TextEdit::singleline(&mut rule.pattern).desired_width(pattern_width).id(id));
+                                                if response.lost_focus() || (response.has_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter))) {
+                                                    self.path_editor = None;
+                                                    response.surrender_focus();
+                                                }
+                                            } else {
+                                                let font = egui::TextStyle::Body.resolve(ui.style());
+                                                let text = truncate_path_left(&rule.pattern, |candidate| {
+                                                    ui.painter().layout_no_wrap(candidate.to_owned(), font.clone(), theme::FG_PRIMARY).size().x <= pattern_width - 12.0
+                                                });
+                                                if ui.add_sized([pattern_width, ui.spacing().interact_size.y], egui::Button::new(text)).clicked() {
+                                                    self.path_editor = Some(i);
+                                                    ui.memory_mut(|memory| memory.request_focus(ui.make_persistent_id(("rule_path", i))));
+                                                }
+                                            }
                                             egui::ComboBox::from_id_salt(("action", i))
                                                 .selected_text(format!("{:?}", rule.action))
                                                 .show_ui(ui, |ui| {
@@ -1866,12 +1921,14 @@ impl eframe::App for ProxyUiApp {
                                 });
                             if let Some(i) = remove {
                                 rules.entries.remove(i);
+                                self.path_editor = self.path_editor.and_then(|index| {
+                                    if index == i { None } else if index > i { Some(index - 1) } else { Some(index) }
+                                });
                                 self.domain_editor = self.domain_editor.and_then(|index| {
                                     if index == i { None } else if index > i { Some(index - 1) } else { Some(index) }
                                 });
                                 self.domain_input.clear();
                             }
-                            ui.add_space(6.0);
                             let mut submit_rules = None;
                             let applying = self.applying;
                             ui.horizontal_wrapped(|ui| {
@@ -1914,15 +1971,18 @@ impl eframe::App for ProxyUiApp {
                             self.send(Command::Rules);
                         }
                     });
-                        });
-                        ui.allocate_ui_with_layout(egui::vec2((row_width - 8.0) * 0.27, row_height), egui::Layout::top_down(egui::Align::Min), |ui| {
-                            let snapshot = self.traffic.snapshot();
-                            traffic::show_net_card(ui, &snapshot);
-                        });
                     });
-                    section_card(ui, "Процессы", |ui| {
-                        ui.horizontal_wrapped(|ui| {
-                            ui.label("Процессы:");
+                    ui.scope_builder(egui::UiBuilder::new().max_rect(net_rect), |ui| {
+                        let snapshot = self.traffic.snapshot();
+                        traffic::show_net_card(ui, &snapshot);
+                    });
+                    ui.add_space(8.0 - ui.spacing().item_spacing.y);
+                    section_card(ui, "", |ui| {
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(ui.available_width(), 28.0),
+                            egui::Layout::left_to_right(egui::Align::Center),
+                            |ui| {
+                            ui.label(egui::RichText::new("Процессы").strong().size(16.5).color(theme::ACCENT));
                             ui.add(
                                 egui::TextEdit::singleline(&mut self.process_filter)
                                     .hint_text("Фильтр по имени, PID или пути...")
@@ -1945,8 +2005,8 @@ impl eframe::App for ProxyUiApp {
                                 );
                             }
                         });
+                        ui.add_space(6.0);
                         if let Some(rules) = &mut self.rules {
-                            ui.add_space(4.0);
                             let filter = self.process_filter.to_lowercase();
                             egui::ScrollArea::vertical()
                                 .id_salt("processes")

@@ -2,7 +2,9 @@ use eframe::egui::{
     self, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Stroke, TextStyle,
     Visuals,
 };
-use std::path::{Path, PathBuf};
+
+const IBM_PLEX_SANS: &[u8] = include_bytes!("../assets/fonts/IBMPlexSans-Regular.ttf");
+const JETBRAINS_MONO: &[u8] = include_bytes!("../assets/fonts/JetBrainsMono-Regular.ttf");
 
 // Базовые фоны (Omarchy Mechanoonna)
 pub const BG_MAIN: Color32 = Color32::from_rgb(0x1c, 0x1b, 0x19);
@@ -119,51 +121,32 @@ fn build_fonts() -> FontDefinitions {
         .ok()
         .and_then(|p| p.parent().map(|d| d.join("fonts")));
 
-    let mut proportional_candidates: Vec<PathBuf> = Vec::new();
-    if let Some(dir) = &exe_fonts_dir {
-        proportional_candidates.push(dir.join("IBMPlexSans-Regular.ttf"));
-        proportional_candidates.push(dir.join("Inter-Regular.ttf"));
-    }
-    proportional_candidates.push(PathBuf::from(r"C:\Windows\Fonts\segoeui.ttf"));
-
-    if let Some(bytes) = load_first_existing(&proportional_candidates) {
-        fonts
-            .font_data
-            .insert("ui_proportional".to_owned(), FontData::from_owned(bytes).into());
-        fonts
-            .families
-            .entry(FontFamily::Proportional)
-            .or_default()
-            .insert(0, "ui_proportional".to_owned());
-    }
-
-    let mut mono_candidates: Vec<PathBuf> = Vec::new();
-    if let Some(dir) = &exe_fonts_dir {
-        mono_candidates.push(dir.join("JetBrainsMono-Regular.ttf"));
-    }
-    mono_candidates.push(PathBuf::from(r"C:\Windows\Fonts\consola.ttf"));
-
-    if let Some(bytes) = load_first_existing(&mono_candidates) {
-        fonts
-            .font_data
-            .insert("ui_monospace".to_owned(), FontData::from_owned(bytes).into());
-        fonts
-            .families
-            .entry(FontFamily::Monospace)
-            .or_default()
-            .insert(0, "ui_monospace".to_owned());
+    for (family, name, filename, embedded) in [
+        (FontFamily::Proportional, "ui_proportional", "IBMPlexSans-Regular.ttf", IBM_PLEX_SANS),
+        (FontFamily::Monospace, "ui_monospace", "JetBrainsMono-Regular.ttf", JETBRAINS_MONO),
+    ] {
+        let embedded_name = format!("{name}_embedded");
+        fonts.font_data.insert(embedded_name.clone(), FontData::from_static(embedded).into());
+        let family_fonts = fonts.families.entry(family).or_default();
+        family_fonts.insert(0, embedded_name);
+        if let Some(bytes) = exe_fonts_dir.as_ref().and_then(|dir| std::fs::read(dir.join(filename)).ok()) {
+            fonts.font_data.insert(name.to_owned(), FontData::from_owned(bytes).into());
+            family_fonts.insert(0, name.to_owned());
+        }
     }
 
     fonts
 }
 
-fn load_first_existing(paths: &[PathBuf]) -> Option<Vec<u8>> {
-    for path in paths {
-        if Path::new(path).is_file()
-            && let Ok(bytes) = std::fs::read(path)
-        {
-            return Some(bytes);
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn embedded_fonts_have_truetype_or_opentype_headers() {
+        for font in [IBM_PLEX_SANS, JETBRAINS_MONO] {
+            assert!(font.len() >= 12);
+            assert!(matches!(&font[..4], b"\x00\x01\x00\x00" | b"OTTO" | b"true"));
         }
     }
-    None
 }
