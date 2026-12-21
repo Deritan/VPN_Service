@@ -51,13 +51,13 @@ fn chamfered_square_sdf(x: f32, y: f32, center: f32, half: f32, cut: f32) -> f32
 /// with a thin brass border and a diamond router/node symbol in the center.
 pub fn window_icon_rgba() -> Vec<u8> {
     let size = WINDOW_ICON_SIZE;
-    let center = size as f32 * 0.5;
+    let center = (size as f32 - 1.0) * 0.5;
     let mut rgba = Vec::with_capacity((size * size * 4) as usize);
 
     for y in 0..size {
         for x in 0..size {
-            let px = x as f32 + 0.5;
-            let py = y as f32 + 0.5;
+            let px = x as f32;
+            let py = y as f32;
             let mut pixel = [0.0_f32; 4];
 
             let sdf = chamfered_square_sdf(px, py, center, 29.0, 9.0);
@@ -179,6 +179,23 @@ mod tests {
     fn pixel_at(rgba: &[u8], size: u32, x: u32, y: u32) -> [u8; 4] {
         let idx = ((y * size + x) * 4) as usize;
         [rgba[idx], rgba[idx + 1], rgba[idx + 2], rgba[idx + 3]]
+    }
+
+    #[test]
+    fn icons_are_mirror_symmetric() {
+        for (size, rgba) in [
+            (WINDOW_ICON_SIZE, window_icon_rgba()),
+            (TRAY_ICON_SIZE, tray_icon_rgba(true, false)),
+            (TRAY_ICON_SIZE, tray_icon_rgba(false, true)),
+        ] {
+            for y in 0..size {
+                for x in 0..size {
+                    let pixel = pixel_at(&rgba, size, x, y);
+                    assert_eq!(pixel, pixel_at(&rgba, size, size - 1 - x, y));
+                    assert_eq!(pixel, pixel_at(&rgba, size, x, size - 1 - y));
+                }
+            }
+        }
     }
 
     #[test]

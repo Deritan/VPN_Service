@@ -25,11 +25,11 @@ pub fn run_ui_window(pipe_name: String) -> Result<()> {
                 width: icon::WINDOW_ICON_SIZE,
                 height: icon::WINDOW_ICON_SIZE,
             })
-            .with_title("VPN Proxy Router"),
+            .with_title("Kestrel"),
         ..Default::default()
     };
     eframe::run_native(
-        "VPN Proxy Router",
+        "Kestrel",
         options,
         Box::new(move |cc| {
             theme::apply(&cc.egui_ctx);
@@ -538,14 +538,17 @@ impl ProxyUiApp {
             0.0,
             egui::TextFormat::simple(egui::FontId::proportional(14.5), text_color),
         );
-        let button = button_with_colors(
-            ui,
-            job,
-            connected,
-            fill,
-            stroke_color,
-            text_color,
-        );
+        let button = ui.allocate_ui_with_layout(egui::vec2(172.0, 28.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+            ui.scope(|ui| {
+                let visuals = &mut ui.style_mut().visuals;
+                visuals.widgets.inactive.bg_fill = fill;
+                visuals.widgets.inactive.weak_bg_fill = fill;
+                visuals.widgets.inactive.bg_stroke = egui::Stroke::new(1.0, stroke_color);
+                visuals.widgets.noninteractive.bg_fill = fill;
+                visuals.widgets.noninteractive.weak_bg_fill = fill;
+                ui.add_enabled(connected, egui::Button::new(job).min_size(egui::vec2(172.0, 28.0)))
+            }).inner
+        }).inner;
         if button.clicked() {
             self.send(Command::Enabled(!enabled));
         }
@@ -1009,6 +1012,15 @@ fn button_with_colors(
         visuals.widgets.noninteractive.weak_bg_fill = fill;
         visuals.widgets.noninteractive.bg_stroke = egui::Stroke::new(1.0, border);
         visuals.widgets.noninteractive.fg_stroke = egui::Stroke::new(1.0, text_color);
+        if fill == theme::ACCENT || fill == theme::ACCENT_BRIGHT {
+            visuals.widgets.hovered.bg_fill = theme::ACCENT_BRIGHT;
+            visuals.widgets.hovered.weak_bg_fill = theme::ACCENT_BRIGHT;
+            visuals.widgets.hovered.fg_stroke = egui::Stroke::new(1.0, theme::BG_MAIN);
+            visuals.widgets.active.bg_fill = theme::ACCENT_BRIGHT;
+            visuals.widgets.active.weak_bg_fill = theme::ACCENT_BRIGHT;
+            visuals.widgets.active.fg_stroke = egui::Stroke::new(1.0, theme::BG_MAIN);
+            visuals.override_text_color = Some(theme::BG_MAIN);
+        }
         ui.add_enabled(enabled, egui::Button::new(text))
     })
     .inner
@@ -1181,16 +1193,15 @@ fn show_title_bar(ui: &mut egui::Ui) {
             let bar_rect = ui.max_rect();
             let mut buttons_left = bar_rect.right();
             ui.horizontal_centered(|ui| {
-                let (icon_rect, _) =
-                    ui.allocate_exact_size(egui::vec2(16.0, 16.0), egui::Sense::hover());
+                let center = egui::pos2(bar_rect.left() + 6.0, bar_rect.center().y);
+                let icon_rect = egui::Rect::from_center_size(center, egui::vec2(18.0, 18.0));
                 icon::paint_mini_icon(ui.painter(), icon_rect);
-                ui.add_space(6.0);
-                ui.label(
-                    egui::RichText::new("VPN PROXY ROUTER")
-                        .monospace()
-                        .size(12.0)
-                        .strong()
-                        .color(theme::ACCENT),
+                ui.painter().text(
+                    egui::pos2(icon_rect.right() + 10.0, center.y),
+                    egui::Align2::LEFT_CENTER,
+                    "KESTREL",
+                    egui::FontId::monospace(12.0),
+                    theme::ACCENT,
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let close = title_bar_button(ui, TitleBarButtonKind::Close, is_maximized);
@@ -1631,11 +1642,17 @@ impl eframe::App for ProxyUiApp {
         egui::Panel::top("top_nav")
             .frame(
                 egui::Frame::default()
-                    .fill(theme::BG_SURFACE)
-                    .stroke(egui::Stroke::new(1.0, theme::BORDER_SUBTLE))
-                    .inner_margin(egui::Margin::symmetric(12, 8)),
+                    .fill(theme::BG_MAIN)
+                    .inner_margin(egui::Margin::symmetric(8, 6)),
             )
             .show(ui, |ui| {
+                egui::Frame::default()
+                    .fill(theme::BG_SURFACE)
+                    .stroke(egui::Stroke::new(1.0, theme::BORDER_SUBTLE))
+                    .corner_radius(egui::CornerRadius::same(2))
+                    .inner_margin(egui::Margin::symmetric(8, 6))
+                    .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
                 ui.horizontal_wrapped(|ui| {
                     // 1. Переключатель прокси
                     self.show_proxy_toggle(ui);
@@ -1687,6 +1704,7 @@ impl eframe::App for ProxyUiApp {
                         self.tab = Tab::Logs;
                     }
                 });
+                    });
             });
 
         egui::Panel::bottom("status_bar")
@@ -1756,87 +1774,19 @@ impl eframe::App for ProxyUiApp {
 
             match self.tab {
                 Tab::Applications => {
-                    egui::Panel::bottom("net_traffic")
-                        .exact_size(78.0)
-                        .frame(
-                            egui::Frame::default()
-                                .fill(theme::BG_MAIN)
-                                .inner_margin(egui::Margin {
-                                    left: 0,
-                                    right: 0,
-                                    top: 2,
-                                    bottom: 4,
-                                }),
-                        )
-                        .show(ui, |ui| {
-                            let snapshot = self.traffic.snapshot();
-                            traffic::show_net_card(ui, &snapshot);
-                        });
-
-                    section_card(ui, "Процессы", |ui| {
-                        ui.horizontal_wrapped(|ui| {
-                            ui.label("Процессы:");
-                            ui.add(
-                                egui::TextEdit::singleline(&mut self.process_filter)
-                                    .hint_text("Фильтр по имени, PID или пути...")
-                                    .desired_width(240.0),
-                            );
-                            if ui.button("Обновить").clicked() {
-                                self.send(Command::Processes);
-                                self.send(Command::Rules);
-                                self.send(Command::SocksListeners);
-                                if !self.adapters_loading && !self.adapters_applying {
-                                    self.adapters_loading = true;
-                                    self.send(Command::Adapters);
-                                }
-                            }
-                            if let Some(rules) = &mut self.rules {
-                                ui.add_space(8.0);
-                                ui.checkbox(
-                                    &mut rules.inherit_children,
-                                    "Наследовать дочерним процессам",
-                                );
-                            }
-                        });
-                        if let Some(rules) = &mut self.rules {
-                            ui.add_space(4.0);
-                            let filter = self.process_filter.to_lowercase();
-                            egui::ScrollArea::vertical()
-                                .id_salt("processes")
-                                .auto_shrink([false, false])
-                                .max_height(170.0)
-                                .show(ui, |ui| {
-                                    ui.set_min_width(ui.available_width());
-                                    for process in &self.processes {
-                                        let label = format!(
-                                            "{}  PID {}  {}",
-                                            process.exe_name,
-                                            process.sample_pid,
-                                            process.exe_path.as_deref().unwrap_or("")
-                                        );
-                                        if !label.to_lowercase().contains(&filter) {
-                                            continue;
-                                        }
-                                        let mut checked = matching_rule(rules, process)
-                                            .map(|r| r.action == RuleAction::Proxy)
-                                            .unwrap_or(process.is_proxied);
-                                        if ui.checkbox(&mut checked, label).changed() {
-                                            set_process_rule(rules, process, checked);
-                                            self.domain_editor = None;
-                                            self.domain_input.clear();
-                                        }
-                                    }
-                                });
-                        }
-                    });
-
-                    section_card(ui, "Правила", |ui| {
+                    let row_height = 250.0;
+                    let row_width = ui.available_width();
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        let rules_width = (row_width - 8.0) * 0.73;
+                        ui.allocate_ui_with_layout(egui::vec2(rules_width, row_height), egui::Layout::top_down(egui::Align::Min), |ui| {
+                    section_card_sized(ui, "Правила", 226.0, |ui| {
                         if let Some(rules) = &mut self.rules {
                             let mut remove = None;
                             egui::ScrollArea::vertical()
                                 .id_salt("rules")
                                 .auto_shrink([false, false])
-                                .max_height(155.0)
+                                .max_height(150.0)
                                 .show(ui, |ui| {
                                     ui.set_min_width(ui.available_width());
                                     let pattern_width = (ui.available_width() * 0.36).clamp(320.0, 420.0);
@@ -1964,6 +1914,69 @@ impl eframe::App for ProxyUiApp {
                             self.send(Command::Rules);
                         }
                     });
+                        });
+                        ui.allocate_ui_with_layout(egui::vec2((row_width - 8.0) * 0.27, row_height), egui::Layout::top_down(egui::Align::Min), |ui| {
+                            let snapshot = self.traffic.snapshot();
+                            traffic::show_net_card(ui, &snapshot);
+                        });
+                    });
+                    section_card(ui, "Процессы", |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label("Процессы:");
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.process_filter)
+                                    .hint_text("Фильтр по имени, PID или пути...")
+                                    .desired_width(240.0),
+                            );
+                            if ui.button("Обновить").clicked() {
+                                self.send(Command::Processes);
+                                self.send(Command::Rules);
+                                self.send(Command::SocksListeners);
+                                if !self.adapters_loading && !self.adapters_applying {
+                                    self.adapters_loading = true;
+                                    self.send(Command::Adapters);
+                                }
+                            }
+                            if let Some(rules) = &mut self.rules {
+                                ui.add_space(8.0);
+                                ui.checkbox(
+                                    &mut rules.inherit_children,
+                                    "Наследовать дочерним процессам",
+                                );
+                            }
+                        });
+                        if let Some(rules) = &mut self.rules {
+                            ui.add_space(4.0);
+                            let filter = self.process_filter.to_lowercase();
+                            egui::ScrollArea::vertical()
+                                .id_salt("processes")
+                                .auto_shrink([false, false])
+                                .max_height(ui.available_height())
+                                .show(ui, |ui| {
+                                    ui.set_min_width(ui.available_width());
+                                    for process in &self.processes {
+                                        let label = format!(
+                                            "{}  PID {}  {}",
+                                            process.exe_name,
+                                            process.sample_pid,
+                                            process.exe_path.as_deref().unwrap_or("")
+                                        );
+                                        if !label.to_lowercase().contains(&filter) {
+                                            continue;
+                                        }
+                                        let mut checked = matching_rule(rules, process)
+                                            .map(|r| r.action == RuleAction::Proxy)
+                                            .unwrap_or(process.is_proxied);
+                                        if ui.checkbox(&mut checked, label).changed() {
+                                            set_process_rule(rules, process, checked);
+                                            self.domain_editor = None;
+                                            self.domain_input.clear();
+                                        }
+                                    }
+                                });
+                        }
+                    });
+
                 }
                 Tab::Settings => {
                     egui::ScrollArea::vertical()

@@ -116,7 +116,7 @@ fn run_tray_loop(pipe_name: String) -> Result<()> {
     let icon = create_tray_icon(current_state.proxy_enabled, current_state.light_taskbar)?;
     let tray_icon = TrayIconBuilder::new()
         .with_menu(Box::new(menu))
-        .with_tooltip("VPN Proxy Router")
+        .with_tooltip("Kestrel")
         .with_icon(icon)
         .build()?;
 

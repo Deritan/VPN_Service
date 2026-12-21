@@ -412,15 +412,15 @@ fn paint_mono(
 
 /// Draws the compact btop/Mechanoonna-style `net` traffic card.
 pub fn show_net_card(ui: &mut egui::Ui, snapshot: &TrafficSnapshot) {
-    const CARD_HEIGHT: f32 = 72.0;
-    const LEFT_WIDTH: f32 = 318.0;
+    const CARD_HEIGHT: f32 = 250.0;
     const BAR_W: f32 = 4.0;
     const BAR_GAP: f32 = 2.0;
     const BRICK_H: f32 = 3.0;
     const BRICK_GAP: f32 = 1.0;
 
     let width = ui.available_width();
-    let (rect, _) = ui.allocate_exact_size(egui::vec2(width, CARD_HEIGHT), egui::Sense::hover());
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(width, CARD_HEIGHT), egui::Sense::hover());
+    response.on_hover_text(format!("RX: {}   TX: {}", format_bytes(snapshot.total_down), format_bytes(snapshot.total_up)));
     let painter = ui.painter_at(rect);
     let corner = egui::CornerRadius::same(2);
     painter.rect_filled(rect, corner, theme::BG_EXTREME);
@@ -449,55 +449,18 @@ pub fn show_net_card(ui: &mut egui::Ui, snapshot: &TrafficSnapshot) {
         10.5,
         theme::FG_MUTED,
     );
-    paint_mono(
-        &painter,
-        Pos2::new(left_x + 132.0, header_y + 1.5),
-        format!(
-            "Σ↓ {}  Σ↑ {}",
-            format_bytes(snapshot.total_down),
-            format_bytes(snapshot.total_up)
-        ),
-        10.5,
-        theme::FG_MUTED,
-    );
 
-    let rx_y = rect.top() + 25.0;
-    let tx_y = rect.top() + 43.0;
-    paint_mono(&painter, Pos2::new(left_x, rx_y), "▼ RX", 12.5, theme::ACCENT);
-    paint_mono(
-        &painter,
-        Pos2::new(left_x + 58.0, rx_y),
-        format_speed(snapshot.current.down),
-        12.5,
-        theme::FG_PRIMARY,
-    );
-    paint_mono(
-        &painter,
-        Pos2::new(left_x + 170.0, rx_y + 1.0),
-        format!("pk {}", format_speed(snapshot.peak_down)),
-        11.0,
-        theme::FG_MUTED,
-    );
-
-    paint_mono(&painter, Pos2::new(left_x, tx_y), "▲ TX", 12.5, theme::ERROR);
-    paint_mono(
-        &painter,
-        Pos2::new(left_x + 58.0, tx_y),
-        format_speed(snapshot.current.up),
-        12.5,
-        theme::FG_PRIMARY,
-    );
-    paint_mono(
-        &painter,
-        Pos2::new(left_x + 170.0, tx_y + 1.0),
-        format!("pk {}", format_speed(snapshot.peak_up)),
-        11.0,
-        theme::FG_MUTED,
-    );
+    for (y, label, current, peak, color) in [
+        (rect.top() + 26.0, "▼ RX", snapshot.current.down, snapshot.peak_down, theme::ACCENT),
+        (rect.top() + 45.0, "▲ TX", snapshot.current.up, snapshot.peak_up, theme::ERROR),
+    ] {
+        paint_mono(&painter, Pos2::new(left_x, y),
+            format!("{label} {}  pk {}", format_speed(current), format_speed(peak)), 11.0, color);
+    }
 
     let chart = Rect::from_min_max(
-        Pos2::new(rect.left() + LEFT_WIDTH, rect.top() + 6.0),
-        Pos2::new(rect.right() - 10.0, rect.bottom() - 6.0),
+        Pos2::new(rect.left() + 10.0, rect.top() + 75.0),
+        Pos2::new(rect.right() - 10.0, rect.bottom() - 10.0),
     );
     if chart.width() <= 8.0 || chart.height() <= 8.0 {
         return;
