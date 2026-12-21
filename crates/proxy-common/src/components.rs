@@ -22,6 +22,14 @@ pub struct ComponentsStatus {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ComponentActionResult {
+    pub ok: bool,
+    pub message: String,
+    pub reboot_required: bool,
+    pub version: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReleaseAsset {
     pub tag: String,
     pub name: String,

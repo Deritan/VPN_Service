@@ -8,6 +8,9 @@ use windows::Win32::System::Console::SetConsoleCtrlHandler;
 use windows::core::BOOL;
 
 mod service_management;
+mod components_cli;
+mod components_archive;
+mod components_runtime;
 
 static CONSOLE_SHUTDOWN_STATE: OnceLock<Arc<AppState>> = OnceLock::new();
 
@@ -66,6 +69,12 @@ fn main() -> Result<()> {
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
         )
         .init();
+
+    let raw_args: Vec<String> = std::env::args().skip(1).collect();
+    if let Some((kind, config_path, status_path, uninstall)) = components_cli::parse_component_args(&raw_args)? {
+        anyhow::ensure!(!components_cli::is_service_mode(&raw_args), "Component action cannot be combined with service mode");
+        return components_cli::run(kind, &config_path, status_path.as_deref(), uninstall);
+    }
 
     let (console, config_path, command) = parse_args()?;
     if let Some(command) = command {
