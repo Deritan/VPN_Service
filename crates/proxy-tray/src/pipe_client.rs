@@ -64,6 +64,7 @@ impl PipeClient {
         }
     }
 
+    #[allow(dead_code)]
     pub fn reload_config(&self) -> Result<()> {
         match self.send(&IpcRequest::ReloadConfig)? {
             IpcResponse::Ok => Ok(()),

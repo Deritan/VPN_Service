@@ -1,4 +1,7 @@
 use crate::components::{self, Action as ComponentAction};
+use crate::icon;
+use crate::theme;
+use crate::traffic;
 use crate::windows_settings::{self, ServiceStatus as WindowsServiceStatus};
 use proxy_common::components::{ComponentActionResult, ComponentsStatus};
 use anyhow::Result;
@@ -14,15 +17,24 @@ use crate::pipe_client::PipeClient;
 pub fn run_ui_window(pipe_name: String) -> Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([900.0, 620.0])
-            .with_min_inner_size([600.0, 400.0])
+            .with_inner_size([1240.0, 680.0])
+            .with_min_inner_size([1240.0, 680.0])
+            .with_decorations(false)
+            .with_icon(egui::IconData {
+                rgba: icon::window_icon_rgba(),
+                width: icon::WINDOW_ICON_SIZE,
+                height: icon::WINDOW_ICON_SIZE,
+            })
             .with_title("VPN Proxy Router"),
         ..Default::default()
     };
     eframe::run_native(
         "VPN Proxy Router",
         options,
-        Box::new(move |_| Ok(Box::new(ProxyUiApp::new(pipe_name)))),
+        Box::new(move |cc| {
+            theme::apply(&cc.egui_ctx);
+            Ok(Box::new(ProxyUiApp::new(pipe_name)))
+        }),
     )
     .map_err(|e| anyhow::anyhow!("Ошибка eframe: {e}"))
 }
@@ -169,11 +181,31 @@ fn adapter_update_request(adapters: Vec<String>) -> IpcRequest {
     IpcRequest::UpdateAdapters { adapters }
 }
 
-#[derive(PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Tab {
     Applications,
     Settings,
+    Components,
     Logs,
+}
+
+impl Tab {
+    #[cfg(test)]
+    const ALL: [Self; 4] = [
+        Self::Applications,
+        Self::Settings,
+        Self::Components,
+        Self::Logs,
+    ];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Applications => "Приложения",
+            Self::Settings => "Настройки",
+            Self::Components => "Компоненты",
+            Self::Logs => "Логи",
+        }
+    }
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum CategoryFilter {
@@ -313,6 +345,7 @@ struct ProxyUiApp {
     system_message: Option<String>,
     controller_info: Option<ControllerInfo>,
     controller_error: Option<String>,
+    traffic: traffic::TrafficMonitor,
     key_copied_at: Option<Instant>,
     components_status: Option<ComponentsStatus>,
     components_error: Option<String>,
@@ -387,6 +420,7 @@ impl ProxyUiApp {
             system_message: None,
             controller_info: None,
             controller_error: None,
+            traffic: traffic::TrafficMonitor::new(),
             key_copied_at: None,
             components_status: None,
             components_error: None,
@@ -400,6 +434,15 @@ impl ProxyUiApp {
     }
     fn send(&self, command: Command) {
         let _ = self.commands.send(command);
+    }
+    fn sync_traffic(&mut self) {
+        let controller = match (&self.status, &self.controller_info) {
+            (Some(_), Some(info)) if !info.controller_url.trim().is_empty() => {
+                Some((info.controller_url.clone(), info.secret.clone()))
+            }
+            _ => None,
+        };
+        self.traffic.set_controller(controller);
     }
     fn load_subscription(&mut self) {
         if self.status.is_some() && !self.subscription_loading {
@@ -454,110 +497,182 @@ impl ProxyUiApp {
             ctx.request_repaint();
         });
     }
+    fn show_proxy_toggle(&mut self, ui: &mut egui::Ui) {
+        let (connected, enabled) = match &self.status {
+            Some(status) => (true, status.enabled),
+            None => (false, false),
+        };
+        let (dot_color, text, fill, stroke_color, text_color) = if !connected {
+            (
+                theme::ERROR,
+                "Прокси выключен",
+                theme::BG_WIDGET,
+                theme::BORDER_SUBTLE,
+                theme::FG_MUTED,
+            )
+        } else if enabled {
+            (
+                theme::STATUS_OK,
+                "Прокси включён",
+                theme::BG_ACTIVE,
+                theme::STATUS_OK,
+                theme::FG_PRIMARY,
+            )
+        } else {
+            (
+                theme::FG_DIM,
+                "Прокси выключен",
+                theme::BG_WIDGET,
+                theme::BORDER_SUBTLE,
+                theme::FG_MUTED,
+            )
+        };
+        let mut job = egui::text::LayoutJob::default();
+        job.append(
+            "● ",
+            0.0,
+            egui::TextFormat::simple(egui::FontId::proportional(13.0), dot_color),
+        );
+        job.append(
+            text,
+            0.0,
+            egui::TextFormat::simple(egui::FontId::proportional(14.5), text_color),
+        );
+        let button = button_with_colors(
+            ui,
+            job,
+            connected,
+            fill,
+            stroke_color,
+            text_color,
+        );
+        if button.clicked() {
+            self.send(Command::Enabled(!enabled));
+        }
+    }
     fn show_components(&mut self, ui: &mut egui::Ui) {
-        ui.heading("Компоненты");
-        ui.horizontal_wrapped(|ui| {
-            if ui.add_enabled(!self.components_loading, egui::Button::new("Обновить статусы")).clicked() {
-                self.refresh_components(ui.ctx().clone());
-            }
-            if ui.add_enabled(!self.updates_loading, egui::Button::new("Проверить обновления")).clicked() {
-                self.check_component_updates(ui.ctx().clone());
-            }
-            if self.components_loading || self.updates_loading { ui.spinner(); }
-        });
-        if let Some(error) = &self.components_error { notice(ui, format!("Ошибка чтения статусов: {error}"), false); }
-        ui.horizontal_wrapped(|ui| {
-            ui.strong("VPN Service (приложение)");
-            ui.label(format!("Текущая: {}", env!("CARGO_PKG_VERSION")));
-            if let Some(updates) = &self.component_updates {
-                match &updates[3] {
-                    Ok(remote) => {
-                        let text = format!("Доступна: {remote}");
-                        if components::update_available(Some(env!("CARGO_PKG_VERSION")), remote) {
-                            ui.colored_label(egui::Color32::from_rgb(30, 150, 80), text);
-                        } else { ui.label(text); }
+        section_card(ui, "VPN Service (приложение)", |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(format!("Текущая: {}", env!("CARGO_PKG_VERSION")));
+                if let Some(updates) = &self.component_updates {
+                    match &updates[3] {
+                        Ok(remote) => {
+                            let text = format!("Доступна: {remote}");
+                            if components::update_available(Some(env!("CARGO_PKG_VERSION")), remote) {
+                                ui.colored_label(theme::ACCENT_BRIGHT, text);
+                            } else { ui.label(text); }
+                        }
+                        Err(error) => { ui.add(egui::Label::new(format!("Ошибка проверки: {error}")).wrap()); }
                     }
-                    Err(error) => { ui.add(egui::Label::new(format!("Ошибка проверки: {error}")).wrap()); }
                 }
+                let update_available = self.component_updates.as_ref().and_then(|updates| updates[3].as_ref().ok())
+                    .is_some_and(|remote| components::update_available(Some(env!("CARGO_PKG_VERSION")), remote));
+                let clicked = if update_available {
+                    accent_button(ui, "Обновить приложение", self.component_busy.is_none()).clicked()
+                } else {
+                    ui.add_enabled(self.component_busy.is_none(), egui::Button::new("Обновить приложение")).clicked()
+                };
+                if clicked {
+                    self.component_action(ComponentAction::UpdateApp, "Обновление приложения...", ui.ctx().clone());
+                }
+            });
+        });
+        section_card(ui, "Компоненты", |ui| {
+            ui.horizontal_wrapped(|ui| {
+                if ui.add_enabled(!self.components_loading, egui::Button::new("Обновить статусы")).clicked() {
+                    self.refresh_components(ui.ctx().clone());
+                }
+                if ui.add_enabled(!self.updates_loading, egui::Button::new("Проверить обновления")).clicked() {
+                    self.check_component_updates(ui.ctx().clone());
+                }
+                if self.components_loading || self.updates_loading { ui.spinner(); }
+            });
+            if let Some(error) = &self.components_error { notice(ui, format!("Ошибка чтения статусов: {error}"), false); }
+            if let Some(progress) = self.component_busy {
+                ui.add_space(4.0);
+                ui.horizontal(|ui| { ui.spinner(); ui.label(progress); });
             }
-            let update_available = self.component_updates.as_ref().and_then(|updates| updates[3].as_ref().ok())
-                .is_some_and(|remote| components::update_available(Some(env!("CARGO_PKG_VERSION")), remote));
-            let mut button = egui::Button::new("Обновить приложение");
-            if update_available { button = button.fill(egui::Color32::from_rgb(30, 150, 80)); }
-            if ui.add_enabled(self.component_busy.is_none(), button).clicked() {
-                self.component_action(ComponentAction::UpdateApp, "Обновление приложения...", ui.ctx().clone());
+            if let Some(result) = &self.component_result {
+                ui.add_space(4.0);
+                match result {
+                    Ok(result) => {
+                        if result.ok {
+                            egui::Frame::default()
+                                .fill(theme::BANNER_SUCCESS_BG)
+                                .stroke(egui::Stroke::new(1.0, theme::STATUS_OK))
+                                .corner_radius(egui::CornerRadius::same(2))
+                                .inner_margin(egui::Margin::same(8))
+                                .show(ui, |ui| {
+                                    ui.set_min_width(ui.available_width());
+                                    ui.add(egui::Label::new(egui::RichText::new(components::format_result(result)).color(theme::FG_PRIMARY)).wrap());
+                                });
+                        } else { notice(ui, components::format_result(result), false); }
+                        if result.reboot_required { notice(ui, "Для завершения установки или удаления драйвера необходимо перезагрузить Windows.", true); }
+                    }
+                    Err(error) if error == "Операция отменена пользователем" => { ui.add(egui::Label::new(error).wrap()); }
+                    Err(error) => notice(ui, error.clone(), false),
+                }
             }
         });
         if let Some(status) = self.components_status.clone() {
             let states = [&status.winpkfilter, &status.mihomo, &status.external_ui];
             for (i, state) in states.into_iter().enumerate() {
                 let name = ["WinpkFilter (ndisrd.sys)", "Mihomo (mihomo.exe)", "Веб-панель (metacubexd)"][i];
-                ui.horizontal_wrapped(|ui| {
-                    ui.strong(name);
-                    ui.label(if state.installed { "Установлен" } else { "Не установлен" });
-                    let version = state.version.as_deref().unwrap_or(if i == 2 && state.installed { "установлена вручную" } else { "неизвестна" });
-                    ui.label(format!("Текущая: {version}"));
-                    if let Some(updates) = &self.component_updates {
-                        match &updates[i] {
-                            Ok(remote) => {
-                                let text = format!("Доступна: {remote}");
-                                if state.installed && components::update_available(state.version.as_deref(), remote) {
-                                    ui.colored_label(egui::Color32::from_rgb(30, 150, 80), text);
-                                } else { ui.label(text); }
+                section_card(ui, name, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        let status_color = if state.installed { theme::STATUS_OK } else { theme::FG_MUTED };
+                        ui.colored_label(status_color, if state.installed { "Установлен" } else { "Не установлен" });
+                        let version = state.version.as_deref().unwrap_or(if i == 2 && state.installed { "установлена вручную" } else { "неизвестна" });
+                        ui.label(format!("Текущая: {version}"));
+                        if let Some(updates) = &self.component_updates {
+                            match &updates[i] {
+                                Ok(remote) => {
+                                    let text = format!("Доступна: {remote}");
+                                    if state.installed && components::update_available(state.version.as_deref(), remote) {
+                                        ui.colored_label(theme::ACCENT_BRIGHT, text);
+                                    } else { ui.label(text); }
+                                }
+                                Err(error) => { ui.add(egui::Label::new(format!("Ошибка проверки: {error}")).wrap()); }
                             }
-                            Err(error) => { ui.add(egui::Label::new(format!("Ошибка проверки: {error}")).wrap()); }
                         }
-                    }
-                    let label = if state.installed { "Обновить" } else if i == 0 { "Установить" } else { "Скачать" };
-                    if ui.add_enabled(self.component_busy.is_none(), egui::Button::new(label)).clicked() {
-                        let (action, progress) = match (i, state.installed) {
-                            (0, true) => (ComponentAction::InstallWinpkfilter, "Обновление WinpkFilter..."),
-                            (0, false) => (ComponentAction::InstallWinpkfilter, "Установка WinpkFilter..."),
-                            (1, true) => (ComponentAction::InstallMihomo, "Обновление Mihomo..."),
-                            (1, false) => (ComponentAction::InstallMihomo, "Установка Mihomo..."),
-                            (2, true) => (ComponentAction::InstallUi, "Обновление веб-панели..."),
-                            _ => (ComponentAction::InstallUi, "Установка веб-панели..."),
-                        };
-                        self.component_action(action, progress, ui.ctx().clone());
-                    }
-                    if i == 0 && ui.add_enabled(state.installed && self.component_busy.is_none(), egui::Button::new("Удалить")).clicked() {
-                        self.component_action(ComponentAction::UninstallWinpkfilter, "Удаление WinpkFilter...", ui.ctx().clone());
+                        let label = if state.installed { "Обновить" } else if i == 0 { "Установить" } else { "Скачать" };
+                        if ui.add_enabled(self.component_busy.is_none(), egui::Button::new(label)).clicked() {
+                            let (action, progress) = match (i, state.installed) {
+                                (0, true) => (ComponentAction::InstallWinpkfilter, "Обновление WinpkFilter..."),
+                                (0, false) => (ComponentAction::InstallWinpkfilter, "Установка WinpkFilter..."),
+                                (1, true) => (ComponentAction::InstallMihomo, "Обновление Mihomo..."),
+                                (1, false) => (ComponentAction::InstallMihomo, "Установка Mihomo..."),
+                                (2, true) => (ComponentAction::InstallUi, "Обновление веб-панели..."),
+                                _ => (ComponentAction::InstallUi, "Установка веб-панели..."),
+                            };
+                            self.component_action(action, progress, ui.ctx().clone());
+                        }
+                        if i == 0 && ui.add_enabled(state.installed && self.component_busy.is_none(), egui::Button::new("Удалить")).clicked() {
+                            self.component_action(ComponentAction::UninstallWinpkfilter, "Удаление WinpkFilter...", ui.ctx().clone());
+                        }
+                    });
+                    if let Some(details) = &state.details {
+                        ui.add(egui::Label::new(egui::RichText::new(details).color(theme::FG_MUTED)).wrap());
                     }
                 });
-                if let Some(details) = &state.details { ui.add(egui::Label::new(details).wrap()); }
             }
-        }
-        if self.components_status.is_none() {
-            if let Some(updates) = &self.component_updates {
+        } else if let Some(updates) = &self.component_updates {
+            section_card(ui, "Доступные версии", |ui| {
                 for (name, result) in ["WinpkFilter", "Mihomo", "metacubexd"].into_iter().zip(updates) {
                     match result {
                         Ok(version) => { ui.label(format!("{name}: {version}")); }
                         Err(error) => { ui.add(egui::Label::new(format!("{name}: ошибка проверки: {error}")).wrap()); }
                     }
                 }
-            }
-        }
-        if let Some(progress) = self.component_busy { ui.horizontal(|ui| { ui.spinner(); ui.label(progress); }); }
-        if let Some(result) = &self.component_result {
-            match result {
-                Ok(result) => {
-                    if result.ok {
-                        let color = if ui.visuals().dark_mode { egui::Color32::from_rgb(30, 75, 45) } else { egui::Color32::from_rgb(225, 245, 230) };
-                        egui::Frame::default().fill(color).inner_margin(egui::Margin::same(8)).show(ui, |ui| {
-                            ui.set_min_width(ui.available_width());
-                            ui.add(egui::Label::new(components::format_result(result)).wrap());
-                        });
-                    } else { notice(ui, components::format_result(result), false); }
-                    if result.reboot_required { notice(ui, "Для завершения установки или удаления драйвера необходимо перезагрузить Windows.", true); }
-                }
-                Err(error) if error == "Операция отменена пользователем" => { ui.add(egui::Label::new(error).wrap()); }
-                Err(error) => notice(ui, error.clone(), false),
-            }
+            });
         }
     }
-    fn open_settings(&mut self, ctx: egui::Context) {
-        self.tab = Tab::Settings;
+    fn open_components(&mut self, ctx: egui::Context) {
+        self.tab = Tab::Components;
         self.refresh_components(ctx);
+    }
+    fn open_settings(&mut self) {
+        self.tab = Tab::Settings;
         if self.status.is_some() { self.send(Command::ControllerInfo); self.load_subscription(); }
         if !self.adapters_dirty && !self.adapters_loading && !self.adapters_applying {
             self.adapters_loading = true;
@@ -589,12 +704,14 @@ impl ProxyUiApp {
                         self.send(Command::ControllerInfo);
                         self.load_subscription();
                     }
+                    self.sync_traffic();
                 }
                 Reply::Status(Err(e)) => {
                     self.status = None;
                     self.controller_info = None;
                     self.controller_error = None;
                     self.connection_error = Some(e);
+                    self.sync_traffic();
                 }
                 Reply::Logs(result) => {
                     self.polling = false;
@@ -706,12 +823,15 @@ impl ProxyUiApp {
                     }
                     self.system_refresh_at = Some(Instant::now() + Duration::from_secs(2));
                 }
-                Reply::ControllerInfo(result) => match result {
-                    Ok(info) if self.status.is_some() => { self.controller_info = Some(info); self.controller_error = None; }
-                    Ok(_) => {}
-                    Err(e) if self.status.is_some() => { self.controller_info = None; self.controller_error = Some(e); }
-                    Err(_) => {}
-                },
+                Reply::ControllerInfo(result) => {
+                    match result {
+                        Ok(info) if self.status.is_some() => { self.controller_info = Some(info); self.controller_error = None; }
+                        Ok(_) => {}
+                        Err(e) if self.status.is_some() => { self.controller_info = None; self.controller_error = Some(e); }
+                        Err(_) => {}
+                    }
+                    self.sync_traffic();
+                }
                 Reply::Subscription(result) => {
                     self.subscription_loading = false;
                     match result {
@@ -855,18 +975,347 @@ fn sort_adapters(adapters: &mut [AdapterInfo]) {
 }
 
 fn notice(ui: &mut egui::Ui, text: impl Into<String>, warning: bool) {
-    let (background, border, foreground) = match (warning, ui.visuals().dark_mode) {
-        (true, false) => ((255, 248, 220), (214, 162, 30), (122, 74, 0)),
-        (true, true) => ((66, 52, 18), (180, 138, 30), (255, 224, 130)),
-        (false, false) => ((255, 235, 238), (190, 55, 65), (130, 20, 30)),
-        (false, true) => ((67, 28, 34), (190, 80, 90), (255, 205, 210)),
+    let (background, border, foreground) = if warning {
+        (theme::BANNER_WARNING_BG, theme::ACCENT_BRIGHT, theme::WARNING)
+    } else {
+        (theme::BANNER_ERROR_BG, theme::ERROR, theme::FG_PRIMARY)
     };
-    let color = |(r, g, b)| egui::Color32::from_rgb(r, g, b);
-    let foreground = color(foreground);
-    egui::Frame::default().fill(color(background)).stroke(egui::Stroke::new(1.0, color(border))).inner_margin(egui::Margin::same(8)).show(ui, |ui| {
-        ui.set_min_width(ui.available_width());
-        ui.add(egui::Label::new(egui::RichText::new(text.into()).color(foreground)).wrap());
-    });
+    egui::Frame::default()
+        .fill(background)
+        .stroke(egui::Stroke::new(1.0, border))
+        .corner_radius(egui::CornerRadius::same(2))
+        .inner_margin(egui::Margin::same(8))
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.add(egui::Label::new(egui::RichText::new(text.into()).color(foreground)).wrap());
+        });
+}
+
+fn button_with_colors(
+    ui: &mut egui::Ui,
+    text: impl Into<egui::WidgetText>,
+    enabled: bool,
+    fill: egui::Color32,
+    border: egui::Color32,
+    text_color: egui::Color32,
+) -> egui::Response {
+    ui.scope(|ui| {
+        let visuals = &mut ui.style_mut().visuals;
+        visuals.widgets.inactive.bg_fill = fill;
+        visuals.widgets.inactive.weak_bg_fill = fill;
+        visuals.widgets.inactive.bg_stroke = egui::Stroke::new(1.0, border);
+        visuals.widgets.inactive.fg_stroke = egui::Stroke::new(1.0, text_color);
+        visuals.widgets.noninteractive.bg_fill = fill;
+        visuals.widgets.noninteractive.weak_bg_fill = fill;
+        visuals.widgets.noninteractive.bg_stroke = egui::Stroke::new(1.0, border);
+        visuals.widgets.noninteractive.fg_stroke = egui::Stroke::new(1.0, text_color);
+        ui.add_enabled(enabled, egui::Button::new(text))
+    })
+    .inner
+}
+
+fn accent_button(ui: &mut egui::Ui, text: impl Into<egui::WidgetText>, enabled: bool) -> egui::Response {
+    button_with_colors(ui, text, enabled, theme::ACCENT, theme::ACCENT, theme::BG_MAIN)
+}
+
+fn nav_tab_button(ui: &mut egui::Ui, active: bool, label: &str) -> egui::Response {
+    let text = if active {
+        egui::RichText::new(label).strong()
+    } else {
+        egui::RichText::new(label)
+    };
+    let (fill, border, text_color) = if active {
+        (theme::ACCENT, theme::ACCENT, theme::BG_MAIN)
+    } else {
+        (theme::BG_SURFACE, theme::BORDER_SUBTLE, theme::FG_PRIMARY)
+    };
+    button_with_colors(ui, text, true, fill, border, text_color)
+}
+
+fn section_card(ui: &mut egui::Ui, title: &str, add_contents: impl FnOnce(&mut egui::Ui)) {
+    section_card_sized(ui, title, 0.0, add_contents);
+}
+
+fn section_card_sized(
+    ui: &mut egui::Ui,
+    title: &str,
+    min_content_height: f32,
+    add_contents: impl FnOnce(&mut egui::Ui),
+) {
+    egui::Frame::default()
+        .fill(theme::BG_SURFACE)
+        .stroke(egui::Stroke::new(1.0, theme::BORDER_SUBTLE))
+        .corner_radius(egui::CornerRadius::same(2))
+        .inner_margin(egui::Margin::same(12))
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            if !title.is_empty() {
+                ui.label(egui::RichText::new(title).strong().size(16.5).color(theme::ACCENT));
+                ui.add_space(4.0);
+            }
+            if min_content_height > 0.0 {
+                ui.set_min_height(min_content_height);
+            }
+            add_contents(ui);
+        });
+    ui.add_space(8.0);
+}
+
+fn viewport_maximized(ctx: &egui::Context) -> bool {
+    ctx.input(|input| input.viewport().maximized.unwrap_or(false))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TitleBarButtonKind {
+    Minimize,
+    Maximize,
+    Close,
+}
+
+fn title_bar_button(
+    ui: &mut egui::Ui,
+    kind: TitleBarButtonKind,
+    is_maximized: bool,
+) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(44.0, 22.0), egui::Sense::click());
+    let hovered = response.hovered();
+    if hovered {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    let (fill, border, glyph) = match (kind, hovered) {
+        (TitleBarButtonKind::Close, true) => (theme::ERROR, theme::ERROR_BRIGHT, theme::FG_PRIMARY),
+        (_, true) => (theme::BG_HOVER, theme::ACCENT, theme::FG_PRIMARY),
+        (_, false) => (egui::Color32::TRANSPARENT, egui::Color32::TRANSPARENT, theme::FG_MUTED),
+    };
+    let painter = ui.painter();
+    if hovered {
+        painter.rect(
+            rect,
+            egui::CornerRadius::same(2),
+            fill,
+            egui::Stroke::new(1.0, border),
+            egui::StrokeKind::Inside,
+        );
+    }
+    let center = rect.center();
+    let glyph_stroke = egui::Stroke::new(1.5, glyph);
+    match kind {
+        TitleBarButtonKind::Minimize => {
+            painter.line_segment(
+                [
+                    egui::pos2(center.x - 4.5, center.y),
+                    egui::pos2(center.x + 4.5, center.y),
+                ],
+                glyph_stroke,
+            );
+        }
+        TitleBarButtonKind::Maximize => {
+            if is_maximized {
+                let back = egui::Rect::from_center_size(
+                    center + egui::vec2(1.5, -1.5),
+                    egui::vec2(8.0, 8.0),
+                );
+                let front = egui::Rect::from_center_size(
+                    center + egui::vec2(-1.5, 1.5),
+                    egui::vec2(8.0, 8.0),
+                );
+                painter.rect_stroke(
+                    back,
+                    egui::CornerRadius::ZERO,
+                    glyph_stroke,
+                    egui::StrokeKind::Inside,
+                );
+                painter.rect_stroke(
+                    front,
+                    egui::CornerRadius::ZERO,
+                    glyph_stroke,
+                    egui::StrokeKind::Inside,
+                );
+            } else {
+                let square = egui::Rect::from_center_size(center, egui::vec2(9.0, 9.0));
+                painter.rect_stroke(
+                    square,
+                    egui::CornerRadius::ZERO,
+                    glyph_stroke,
+                    egui::StrokeKind::Inside,
+                );
+            }
+        }
+        TitleBarButtonKind::Close => {
+            let d = 4.5;
+            painter.line_segment(
+                [
+                    egui::pos2(center.x - d, center.y - d),
+                    egui::pos2(center.x + d, center.y + d),
+                ],
+                glyph_stroke,
+            );
+            painter.line_segment(
+                [
+                    egui::pos2(center.x - d, center.y + d),
+                    egui::pos2(center.x + d, center.y - d),
+                ],
+                glyph_stroke,
+            );
+        }
+    }
+    response
+}
+
+fn show_title_bar(ui: &mut egui::Ui) {
+    let is_maximized = viewport_maximized(ui.ctx());
+    egui::Panel::top("title_bar")
+        .exact_size(32.0)
+        .frame(
+            egui::Frame::default()
+                .fill(theme::BG_EXTREME)
+                .stroke(egui::Stroke::new(1.0, theme::BORDER_SUBTLE))
+                .inner_margin(egui::Margin {
+                    left: 10,
+                    right: 8,
+                    top: 4,
+                    bottom: 4,
+                }),
+        )
+        .show(ui, |ui| {
+            let bar_rect = ui.max_rect();
+            let mut buttons_left = bar_rect.right();
+            ui.horizontal_centered(|ui| {
+                let (icon_rect, _) =
+                    ui.allocate_exact_size(egui::vec2(16.0, 16.0), egui::Sense::hover());
+                icon::paint_mini_icon(ui.painter(), icon_rect);
+                ui.add_space(6.0);
+                ui.label(
+                    egui::RichText::new("VPN PROXY ROUTER")
+                        .monospace()
+                        .size(12.0)
+                        .strong()
+                        .color(theme::ACCENT),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let close = title_bar_button(ui, TitleBarButtonKind::Close, is_maximized);
+                    let maximize = title_bar_button(ui, TitleBarButtonKind::Maximize, is_maximized);
+                    let minimize = title_bar_button(ui, TitleBarButtonKind::Minimize, is_maximized);
+                    buttons_left = buttons_left
+                        .min(close.rect.left())
+                        .min(maximize.rect.left())
+                        .min(minimize.rect.left());
+                    if close.clicked() {
+                        ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+                    }
+                    if maximize.clicked() {
+                        ui.ctx().send_viewport_cmd(egui::ViewportCommand::Maximized(!is_maximized));
+                    }
+                    if minimize.clicked() {
+                        ui.ctx().send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+                    }
+                });
+            });
+            let drag_rect =
+                egui::Rect::from_min_max(bar_rect.min, egui::pos2(buttons_left, bar_rect.max.y));
+            let drag = ui.interact(
+                drag_rect,
+                ui.scope_id().with("title_bar_drag"),
+                egui::Sense::click_and_drag(),
+            );
+            if drag.double_clicked() {
+                ui.ctx().send_viewport_cmd(egui::ViewportCommand::Maximized(!is_maximized));
+            } else if drag.is_pointer_button_down_on() {
+                ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
+            }
+        });
+}
+
+#[derive(Clone, Copy)]
+enum ResizeEdge {
+    North,
+    South,
+    East,
+    West,
+    NorthEast,
+    NorthWest,
+    SouthEast,
+    SouthWest,
+}
+
+impl ResizeEdge {
+    fn direction(self) -> egui::ResizeDirection {
+        match self {
+            Self::North => egui::ResizeDirection::North,
+            Self::South => egui::ResizeDirection::South,
+            Self::East => egui::ResizeDirection::East,
+            Self::West => egui::ResizeDirection::West,
+            Self::NorthEast => egui::ResizeDirection::NorthEast,
+            Self::NorthWest => egui::ResizeDirection::NorthWest,
+            Self::SouthEast => egui::ResizeDirection::SouthEast,
+            Self::SouthWest => egui::ResizeDirection::SouthWest,
+        }
+    }
+
+    fn cursor(self) -> egui::CursorIcon {
+        match self {
+            Self::North | Self::South => egui::CursorIcon::ResizeVertical,
+            Self::East | Self::West => egui::CursorIcon::ResizeHorizontal,
+            Self::NorthWest | Self::SouthEast => egui::CursorIcon::ResizeNwSe,
+            Self::NorthEast | Self::SouthWest => egui::CursorIcon::ResizeNeSw,
+        }
+    }
+}
+
+fn resize_edge_at(pos: egui::Pos2, rect: egui::Rect, border: f32) -> Option<ResizeEdge> {
+    if pos.x < rect.left()
+        || pos.x > rect.right()
+        || pos.y < rect.top()
+        || pos.y > rect.bottom()
+    {
+        return None;
+    }
+    let left = pos.x < rect.left() + border;
+    let right = pos.x > rect.right() - border;
+    let top = pos.y < rect.top() + border;
+    let bottom = pos.y > rect.bottom() - border;
+    match (left, right, top, bottom) {
+        (true, _, true, _) => Some(ResizeEdge::NorthWest),
+        (_, true, true, _) => Some(ResizeEdge::NorthEast),
+        (true, _, _, true) => Some(ResizeEdge::SouthWest),
+        (_, true, _, true) => Some(ResizeEdge::SouthEast),
+        (true, _, _, _) => Some(ResizeEdge::West),
+        (_, true, _, _) => Some(ResizeEdge::East),
+        (_, _, true, _) => Some(ResizeEdge::North),
+        (_, _, _, true) => Some(ResizeEdge::South),
+        _ => None,
+    }
+}
+
+fn handle_window_resize(ctx: &egui::Context) {
+    if viewport_maximized(ctx) {
+        return;
+    }
+    let rect = ctx.viewport_rect();
+    let Some(pos) = ctx.input(|input| input.pointer.hover_pos()) else {
+        return;
+    };
+    let Some(edge) = resize_edge_at(pos, rect, 6.0) else {
+        return;
+    };
+    ctx.set_cursor_icon(edge.cursor());
+    if ctx.input(|input| input.pointer.primary_pressed()) {
+        ctx.send_viewport_cmd(egui::ViewportCommand::BeginResize(edge.direction()));
+    }
+}
+
+fn paint_window_border(ctx: &egui::Context) {
+    let rect = ctx.viewport_rect();
+    let painter = ctx.layer_painter(egui::LayerId::new(
+        egui::Order::Foreground,
+        egui::Id::unique("window_outer_border"),
+    ));
+    painter.rect_stroke(
+        rect,
+        egui::CornerRadius::ZERO,
+        egui::Stroke::new(1.0, theme::BORDER_SUBTLE),
+        egui::StrokeKind::Inside,
+    );
 }
 
 fn process_rule(process: &RunningProcess) -> (RuleKind, String) {
@@ -1125,6 +1574,29 @@ mod tests {
         );
         assert_eq!(rules.entries.len(), 2);
     }
+
+    #[test]
+    fn tabs_include_components_in_expected_order() {
+        assert_eq!(
+            Tab::ALL,
+            [Tab::Applications, Tab::Settings, Tab::Components, Tab::Logs]
+        );
+        let labels: Vec<&str> = Tab::ALL.into_iter().map(Tab::label).collect();
+        assert_eq!(labels, ["Приложения", "Настройки", "Компоненты", "Логи"]);
+    }
+
+    #[test]
+    fn open_components_and_settings_update_tab_and_loading_state() {
+        let mut app = ProxyUiApp::new("unused-test-pipe".into());
+        assert_eq!(app.tab, Tab::Applications);
+
+        app.open_components(egui::Context::default());
+        assert_eq!(app.tab, Tab::Components);
+        assert!(app.components_loading);
+
+        app.open_settings();
+        assert_eq!(app.tab, Tab::Settings);
+    }
 }
 
 impl eframe::App for ProxyUiApp {
@@ -1153,407 +1625,540 @@ impl eframe::App for ProxyUiApp {
             self.load_subscription();
         }
         ui.ctx().request_repaint_after(Duration::from_millis(200));
-        egui::CentralPanel::default().show(ui, |ui| {
-            if let Some(status) = self.status.clone() {
+
+        show_title_bar(ui);
+
+        egui::Panel::top("top_nav")
+            .frame(
+                egui::Frame::default()
+                    .fill(theme::BG_SURFACE)
+                    .stroke(egui::Stroke::new(1.0, theme::BORDER_SUBTLE))
+                    .inner_margin(egui::Margin::symmetric(12, 8)),
+            )
+            .show(ui, |ui| {
                 ui.horizontal_wrapped(|ui| {
-                    let mut enabled = status.enabled;
-                    if ui.checkbox(&mut enabled, "Прокси включён").changed() {
-                        self.send(Command::Enabled(enabled));
+                    // 1. Переключатель прокси
+                    self.show_proxy_toggle(ui);
+                    ui.separator();
+
+                    // 2. Вкладка «Приложения»
+                    if nav_tab_button(ui, self.tab == Tab::Applications, Tab::Applications.label()).clicked() {
+                        self.tab = Tab::Applications;
                     }
-                    ui.label(format!(
-                        "Mihomo: {} | PID: {} | SOCKS5: {} | перезапусков: {}",
-                        if status.mihomo_running {
-                            "работает"
-                        } else {
-                            "остановлен"
-                        },
-                        status.mihomo_pid.map(|x| x.to_string()).unwrap_or_default(),
-                        status
-                            .mihomo_socks_port
-                            .map(|x| x.to_string())
-                            .unwrap_or_default(),
-                        status.mihomo_restarts
-                    ));
+                    ui.separator();
+
+                    // 3. Кнопка «Веб-панель»
+                    let online = self.status.is_some();
                     let info = self.controller_info.as_ref();
-                    if ui.add_enabled(info.is_some_and(|i| i.ui_installed && !i.ui_url.is_empty()), egui::Button::new("Веб-панель")).clicked() {
+                    if ui.add_enabled(online && info.is_some_and(|i| i.ui_installed && !i.ui_url.is_empty()), egui::Button::new("Веб-панель")).clicked() {
                         if let Some(info) = info {
-                            if let Err(e) = windows_settings::open_url(&info.ui_url) { self.error = Some(format!("Не удалось открыть веб-панель: {e}")); }
+                            if let Err(e) = windows_settings::open_url(&info.ui_url) {
+                                self.error = Some(format!("Не удалось открыть веб-панель: {e}"));
+                            }
                         }
                     }
-                    if ui.add_enabled(info.is_some_and(|i| !i.secret.is_empty()), egui::Button::new("Копировать ключ")).clicked() {
+
+                    // 4. Кнопка «Копировать ключ»
+                    if ui.add_enabled(online && info.is_some_and(|i| !i.secret.is_empty()), egui::Button::new("Копировать ключ")).clicked() {
                         if let Some(info) = info {
                             ui.ctx().copy_text(info.secret.clone());
                             self.key_copied_at = Some(Instant::now());
                         }
                     }
-                    if self.key_copied_at.is_some_and(|at| at.elapsed() < Duration::from_secs(3)) {
-                        ui.label("Ключ скопирован");
-                    }
-                    if ui.button("Перезапустить Mihomo").clicked() {
+
+                    // 5. Кнопка «Перезапустить Mihomo»
+                    if ui.add_enabled(online, egui::Button::new("Перезапустить Mihomo")).clicked() {
                         self.send(Command::Restart);
                     }
-                    if ui.button("Настройки").clicked() {
-                        self.open_settings(ui.ctx().clone());
+                    ui.separator();
+
+                    // 6. Вкладка «Настройки»
+                    if nav_tab_button(ui, self.tab == Tab::Settings, Tab::Settings.label()).clicked() {
+                        self.open_settings();
+                    }
+
+                    // 7. Вкладка «Компоненты»
+                    if nav_tab_button(ui, self.tab == Tab::Components, Tab::Components.label()).clicked() {
+                        self.open_components(ui.ctx().clone());
+                    }
+
+                    // 8. Вкладка «Логи»
+                    if nav_tab_button(ui, self.tab == Tab::Logs, Tab::Logs.label()).clicked() {
+                        self.tab = Tab::Logs;
                     }
                 });
+            });
+
+        egui::Panel::bottom("status_bar")
+            .frame(
+                egui::Frame::default()
+                    .fill(theme::BG_EXTREME)
+                    .stroke(egui::Stroke::new(1.0, theme::BORDER_SUBTLE))
+                    .inner_margin(egui::Margin::symmetric(12, 5)),
+            )
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    if let Some(status) = &self.status {
+                        ui.label(egui::RichText::new("●").monospace().color(theme::STATUS_OK));
+                        ui.label(egui::RichText::new("IPC: подключено").monospace().color(theme::FG_PRIMARY));
+                        ui.separator();
+                        let pid = status.mihomo_pid.map(|x| x.to_string()).unwrap_or_else(|| "—".into());
+                        let socks = status.mihomo_socks_port.map(|x| x.to_string()).unwrap_or_else(|| "—".into());
+                        let state = if status.mihomo_running { "работает" } else { "остановлен" };
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "Mihomo: {state} | PID: {pid} | SOCKS5: {socks} | перезапусков: {}",
+                                status.mihomo_restarts
+                            ))
+                            .monospace()
+                            .color(theme::FG_MUTED),
+                        );
+                    } else {
+                        ui.label(egui::RichText::new("●").monospace().color(theme::ERROR));
+                        ui.label(egui::RichText::new("IPC: нет связи").monospace().color(theme::FG_MUTED));
+                        ui.separator();
+                        ui.label(
+                            egui::RichText::new("Служба не запущена")
+                                .monospace()
+                                .color(theme::FG_DIM),
+                        );
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(
+                            egui::RichText::new(format!("v{}", env!("CARGO_PKG_VERSION")))
+                                .monospace()
+                                .color(theme::FG_DIM),
+                        );
+                        if self.key_copied_at.is_some_and(|at| at.elapsed() < Duration::from_secs(3)) {
+                            ui.separator();
+                            ui.label(
+                                egui::RichText::new("Ключ скопирован")
+                                    .monospace()
+                                    .color(theme::ACCENT_BRIGHT),
+                            );
+                        }
+                    });
+                });
+            });
+
+        egui::CentralPanel::default().show(ui, |ui| {
+            if let Some(status) = &self.status {
                 if let Some(e) = &status.last_error {
                     notice(ui, e.clone(), false);
                 }
                 if let Some(e) = &status.auto_doh_warning {
                     notice(ui, e.clone(), true);
                 }
-            } else {
-                ui.horizontal_wrapped(|ui| {
-                    ui.label("Служба не запущена");
-                    if ui.button("Настройки").clicked() {
-                        self.open_settings(ui.ctx().clone());
-                    }
-                });
             }
             for error in unique_errors([&self.connection_error, &self.error, &self.rules_error, &self.processes_error, &self.adapters_error, &self.listeners_error, &self.logs_error]) {
                 notice(ui, error.to_owned(), false);
             }
-            ui.separator();
-            ui.horizontal(|ui| {
-                ui.selectable_value(&mut self.tab, Tab::Applications, "Приложения (Whitelist)");
-                if ui.selectable_value(&mut self.tab, Tab::Settings, "Настройки").clicked() {
-                    self.open_settings(ui.ctx().clone());
-                }
-                ui.selectable_value(&mut self.tab, Tab::Logs, "Логи");
-            });
-            ui.separator();
+
             match self.tab {
                 Tab::Applications => {
-                    ui.horizontal(|ui| {
-                        ui.label("Процессы:");
-                        ui.text_edit_singleline(&mut self.process_filter);
-                        if ui.button("Обновить").clicked() {
-                            self.send(Command::Processes);
-                            self.send(Command::Rules);
-                            self.send(Command::SocksListeners);
-                            if !self.adapters_loading && !self.adapters_applying {
-                                self.adapters_loading = true;
-                                self.send(Command::Adapters);
+                    egui::Panel::bottom("net_traffic")
+                        .exact_size(78.0)
+                        .frame(
+                            egui::Frame::default()
+                                .fill(theme::BG_MAIN)
+                                .inner_margin(egui::Margin {
+                                    left: 0,
+                                    right: 0,
+                                    top: 2,
+                                    bottom: 4,
+                                }),
+                        )
+                        .show(ui, |ui| {
+                            let snapshot = self.traffic.snapshot();
+                            traffic::show_net_card(ui, &snapshot);
+                        });
+
+                    section_card(ui, "Процессы", |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label("Процессы:");
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.process_filter)
+                                    .hint_text("Фильтр по имени, PID или пути...")
+                                    .desired_width(240.0),
+                            );
+                            if ui.button("Обновить").clicked() {
+                                self.send(Command::Processes);
+                                self.send(Command::Rules);
+                                self.send(Command::SocksListeners);
+                                if !self.adapters_loading && !self.adapters_applying {
+                                    self.adapters_loading = true;
+                                    self.send(Command::Adapters);
+                                }
                             }
+                            if let Some(rules) = &mut self.rules {
+                                ui.add_space(8.0);
+                                ui.checkbox(
+                                    &mut rules.inherit_children,
+                                    "Наследовать дочерним процессам",
+                                );
+                            }
+                        });
+                        if let Some(rules) = &mut self.rules {
+                            ui.add_space(4.0);
+                            let filter = self.process_filter.to_lowercase();
+                            egui::ScrollArea::vertical()
+                                .id_salt("processes")
+                                .auto_shrink([false, false])
+                                .max_height(170.0)
+                                .show(ui, |ui| {
+                                    ui.set_min_width(ui.available_width());
+                                    for process in &self.processes {
+                                        let label = format!(
+                                            "{}  PID {}  {}",
+                                            process.exe_name,
+                                            process.sample_pid,
+                                            process.exe_path.as_deref().unwrap_or("")
+                                        );
+                                        if !label.to_lowercase().contains(&filter) {
+                                            continue;
+                                        }
+                                        let mut checked = matching_rule(rules, process)
+                                            .map(|r| r.action == RuleAction::Proxy)
+                                            .unwrap_or(process.is_proxied);
+                                        if ui.checkbox(&mut checked, label).changed() {
+                                            set_process_rule(rules, process, checked);
+                                            self.domain_editor = None;
+                                            self.domain_input.clear();
+                                        }
+                                    }
+                                });
                         }
                     });
-                    if let Some(rules) = &mut self.rules {
-                        ui.checkbox(
-                            &mut rules.inherit_children,
-                            "Наследовать дочерним процессам",
-                        );
-                        let filter = self.process_filter.to_lowercase();
-                        egui::ScrollArea::vertical()
-                            .id_salt("processes")
-                            .max_height(190.0)
-                            .show(ui, |ui| {
-                                for process in &self.processes {
-                                    let label = format!(
-                                        "{}  PID {}  {}",
-                                        process.exe_name,
-                                        process.sample_pid,
-                                        process.exe_path.as_deref().unwrap_or("")
-                                    );
-                                    if !label.to_lowercase().contains(&filter) {
-                                        continue;
-                                    }
-                                    let mut checked = matching_rule(rules, process)
-                                        .map(|r| r.action == RuleAction::Proxy)
-                                        .unwrap_or(process.is_proxied);
-                                    if ui.checkbox(&mut checked, label).changed() {
-                                        set_process_rule(rules, process, checked);
-                                        self.domain_editor = None;
-                                        self.domain_input.clear();
-                                    }
-                                }
-                            });
-                        ui.separator();
-                        ui.label("Правила");
-                        let mut remove = None;
-                        egui::ScrollArea::vertical()
-                            .id_salt("rules")
-                            .max_height(180.0)
-                            .show(ui, |ui| {
-                                for (i, rule) in rules.entries.iter_mut().enumerate() {
-                                    ui.horizontal_wrapped(|ui| {
-                                        ui.label(format!("{:?}", rule.kind));
-                                        ui.add(egui::TextEdit::singleline(&mut rule.pattern).desired_width(150.0));
-                                        egui::ComboBox::from_id_salt(("action", i))
-                                            .selected_text(format!("{:?}", rule.action))
-                                            .show_ui(ui, |ui| {
-                                                ui.selectable_value(
-                                                    &mut rule.action,
-                                                    RuleAction::Proxy,
-                                                    "Proxy",
-                                                );
-                                                ui.selectable_value(
-                                                    &mut rule.action,
-                                                    RuleAction::Direct,
-                                                    "Direct",
-                                                );
-                                            });
-                                        if rule.action == RuleAction::Proxy {
-                                            let default_port = self.status.as_ref().and_then(|status| status.mihomo_socks_port);
-                                            egui::ComboBox::from_id_salt(("socks_port", i))
-                                                .selected_text(socks_port_label(rule.socks_port, &self.listeners, default_port))
+
+                    section_card(ui, "Правила", |ui| {
+                        if let Some(rules) = &mut self.rules {
+                            let mut remove = None;
+                            egui::ScrollArea::vertical()
+                                .id_salt("rules")
+                                .auto_shrink([false, false])
+                                .max_height(155.0)
+                                .show(ui, |ui| {
+                                    ui.set_min_width(ui.available_width());
+                                    let pattern_width = (ui.available_width() * 0.36).clamp(320.0, 420.0);
+                                    for (i, rule) in rules.entries.iter_mut().enumerate() {
+                                        ui.horizontal_wrapped(|ui| {
+                                            ui.label(egui::RichText::new(format!("{:?}", rule.kind)).color(theme::FG_MUTED));
+                                            ui.add(egui::TextEdit::singleline(&mut rule.pattern).desired_width(pattern_width));
+                                            egui::ComboBox::from_id_salt(("action", i))
+                                                .selected_text(format!("{:?}", rule.action))
                                                 .show_ui(ui, |ui| {
-                                                    ui.selectable_value(&mut rule.socks_port, None, socks_port_label(None, &self.listeners, default_port));
-                                                    for listener in self.listeners.iter().filter(|listener| !listener.is_default) {
-                                                        ui.selectable_value(&mut rule.socks_port, Some(listener.port), format!("{} ({})", listener.name, listener.port));
-                                                    }
+                                                    ui.selectable_value(
+                                                        &mut rule.action,
+                                                        RuleAction::Proxy,
+                                                        "Proxy",
+                                                    );
+                                                    ui.selectable_value(
+                                                        &mut rule.action,
+                                                        RuleAction::Direct,
+                                                        "Direct",
+                                                    );
                                                 });
-                                            let label = if rule.domains.is_empty() { "Домены: Все".to_owned() } else { format!("Домены: {}", rule.domains.len()) };
-                                            if ui.button(label).clicked() {
-                                                self.domain_editor = if self.domain_editor == Some(i) { None } else { Some(i) };
-                                                self.domain_input.clear();
-                                            }
-                                        }
-                                        if ui.button("✕").on_hover_text("Удалить").clicked() {
-                                            remove = Some(i);
-                                        }
-                                    });
-                                    if rule.action == RuleAction::Proxy && self.domain_editor == Some(i) {
-                                        ui.indent(("domains", i), |ui| {
-                                            ui.label("Пустой список: весь трафик программы через прокси. Иначе через прокси идут только указанные домены, остальное DIRECT.");
-                                            ui.horizontal(|ui| {
-                                                let input = ui.add(egui::TextEdit::singleline(&mut self.domain_input).hint_text("gravityshavings.net"));
-                                                let enter = input.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
-                                                if ui.button("Добавить").clicked() || enter {
-                                                    add_domains(&mut rule.domains, &self.domain_input);
+                                            if rule.action == RuleAction::Proxy {
+                                                let default_port = self.status.as_ref().and_then(|status| status.mihomo_socks_port);
+                                                egui::ComboBox::from_id_salt(("socks_port", i))
+                                                    .selected_text(socks_port_label(rule.socks_port, &self.listeners, default_port))
+                                                    .show_ui(ui, |ui| {
+                                                        ui.selectable_value(&mut rule.socks_port, None, socks_port_label(None, &self.listeners, default_port));
+                                                        for listener in self.listeners.iter().filter(|listener| !listener.is_default) {
+                                                            ui.selectable_value(&mut rule.socks_port, Some(listener.port), format!("{} ({})", listener.name, listener.port));
+                                                        }
+                                                    });
+                                                let label = if rule.domains.is_empty() { "Домены: Все".to_owned() } else { format!("Домены: {}", rule.domains.len()) };
+                                                if ui.button(label).clicked() {
+                                                    self.domain_editor = if self.domain_editor == Some(i) { None } else { Some(i) };
                                                     self.domain_input.clear();
                                                 }
+                                            }
+                                            if ui.button("✕").on_hover_text("Удалить").clicked() {
+                                                remove = Some(i);
+                                            }
+                                        });
+                                        if rule.action == RuleAction::Proxy && self.domain_editor == Some(i) {
+                                            ui.indent(("domains", i), |ui| {
+                                                ui.label(egui::RichText::new("Пустой список: весь трафик программы через прокси. Иначе через прокси идут только указанные домены, остальное DIRECT.").color(theme::FG_MUTED));
+                                                ui.horizontal(|ui| {
+                                                    let input = ui.add(egui::TextEdit::singleline(&mut self.domain_input).hint_text("gravityshavings.net"));
+                                                    let enter = input.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
+                                                    if ui.button("Добавить").clicked() || enter {
+                                                        add_domains(&mut rule.domains, &self.domain_input);
+                                                        self.domain_input.clear();
+                                                    }
+                                                });
+                                                let mut delete = None;
+                                                ui.horizontal_wrapped(|ui| {
+                                                    for (index, domain) in rule.domains.iter().enumerate() {
+                                                        egui::Frame::default()
+                                                            .fill(theme::BG_WIDGET)
+                                                            .stroke(egui::Stroke::new(1.0, theme::ACCENT))
+                                                            .corner_radius(egui::CornerRadius::same(2))
+                                                            .inner_margin(egui::Margin::symmetric(6, 2))
+                                                            .show(ui, |ui| {
+                                                                ui.horizontal(|ui| {
+                                                                    ui.spacing_mut().item_spacing.x = 4.0;
+                                                                    ui.label(egui::RichText::new(domain).color(theme::FG_PRIMARY).small());
+                                                                    if ui.add(egui::Button::new(egui::RichText::new("×").color(theme::ACCENT_BRIGHT).small()).frame(false)).on_hover_text("Удалить домен").clicked() {
+                                                                        delete = Some(index);
+                                                                    }
+                                                                });
+                                                            });
+                                                    }
+                                                });
+                                                if let Some(index) = delete { rule.domains.remove(index); }
+                                                if ui.button("Очистить (весь трафик)").clicked() { rule.domains.clear(); }
                                             });
-                                            let mut delete = None;
-                                            ui.horizontal_wrapped(|ui| {
-                                                for (index, domain) in rule.domains.iter().enumerate() {
-                                                    ui.label(domain);
-                                                    if ui.small_button("×").on_hover_text("Удалить домен").clicked() { delete = Some(index); }
-                                                }
-                                            });
-                                            if let Some(index) = delete { rule.domains.remove(index); }
-                                            if ui.button("Очистить (весь трафик)").clicked() { rule.domains.clear(); }
+                                        }
+                                    }
+                                });
+                            if let Some(i) = remove {
+                                rules.entries.remove(i);
+                                self.domain_editor = self.domain_editor.and_then(|index| {
+                                    if index == i { None } else if index > i { Some(index - 1) } else { Some(index) }
+                                });
+                                self.domain_input.clear();
+                            }
+                            ui.add_space(6.0);
+                            let mut submit_rules = None;
+                            let applying = self.applying;
+                            ui.horizontal_wrapped(|ui| {
+                                if ui.button("Добавить .exe").clicked() {
+                                    if let Some(path) = rfd::FileDialog::new()
+                                        .add_filter("Executable", &["exe"])
+                                        .pick_file()
+                                    {
+                                        rules.entries.push(RuleEntry {
+                                            kind: RuleKind::ExePath,
+                                            pattern: path.to_string_lossy().into_owned(),
+                                            action: RuleAction::Proxy,
+                                            socks_port: None,
+                                            domains: Vec::new(),
                                         });
                                     }
                                 }
-                            });
-                        if let Some(i) = remove {
-                            rules.entries.remove(i);
-                            self.domain_editor = self.domain_editor.and_then(|index| {
-                                if index == i { None } else if index > i { Some(index - 1) } else { Some(index) }
-                            });
-                            self.domain_input.clear();
-                        }
-                        ui.horizontal_wrapped(|ui| {
-                            if ui.button("Добавить .exe").clicked() {
-                                if let Some(path) = rfd::FileDialog::new()
-                                    .add_filter("Executable", &["exe"])
-                                    .pick_file()
-                                {
-                                    rules.entries.push(RuleEntry {
-                                        kind: RuleKind::ExePath,
-                                        pattern: path.to_string_lossy().into_owned(),
-                                        action: RuleAction::Proxy,
-                                        socks_port: None,
-                                        domains: Vec::new(),
-                                    });
+                                if ui.button("Добавить папку").clicked() {
+                                    if let Some(path) = rfd::FileDialog::new().pick_folder() {
+                                        rules.entries.push(RuleEntry {
+                                            kind: RuleKind::Folder,
+                                            pattern: path.to_string_lossy().into_owned(),
+                                            action: RuleAction::Proxy,
+                                            socks_port: None,
+                                            domains: Vec::new(),
+                                        });
+                                    }
                                 }
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    let save = accent_button(ui, "Применить правила", !applying).clicked();
+                                    submit_rules = save.then(|| rules.clone());
+                                });
+                            });
+                            if let Some(rules) = submit_rules {
+                                self.applying = true;
+                                self.rules_submitted = Some(rules.clone());
+                                self.send(Command::Update(rules));
                             }
-                            if ui.button("Добавить папку").clicked() {
-                                if let Some(path) = rfd::FileDialog::new().pick_folder() {
-                                    rules.entries.push(RuleEntry {
-                                        kind: RuleKind::Folder,
-                                        pattern: path.to_string_lossy().into_owned(),
-                                        action: RuleAction::Proxy,
-                                        socks_port: None,
-                                        domains: Vec::new(),
-                                    });
-                                }
-                            }
-                        });
-                        let save = ui
-                            .add_enabled(!self.applying, egui::Button::new("Применить правила"))
-                            .clicked();
-                        let updated = save.then(|| rules.clone());
-                        if let Some(rules) = updated {
-                            self.applying = true;
-                            self.rules_submitted = Some(rules.clone());
-                            self.send(Command::Update(rules));
+                        } else if ui.button("Загрузить правила").clicked() {
+                            self.send(Command::Rules);
                         }
-                    } else if ui.button("Загрузить правила").clicked() {
-                        self.send(Command::Rules);
-                    }
+                    });
                 }
                 Tab::Settings => {
-                    egui::ScrollArea::vertical().show(ui, |ui| {
-                        self.show_components(ui);
-                        ui.separator();
-                        ui.heading("Режим работы и служба Windows (VpnProxyRouter)");
-                        let status = match &self.system_status {
-                            Some(WindowsServiceStatus::NotInstalled) => "Не установлена",
-                            Some(WindowsServiceStatus::Stopped) => "Остановлена",
-                            Some(WindowsServiceStatus::Running) => "Работает",
-                            None => "Неизвестно",
-                        };
-                        ui.label(format!("Состояние: {status}"));
-                        let mode = match (&self.system_status, &self.status) {
-                            (_, Some(status)) if status.portable => "Portable (подключено)",
-                            (_, Some(_)) => "Служба Windows (подключена)",
-                            (Some(WindowsServiceStatus::Running), None) => "Служба Windows (нет связи)",
-                            (Some(_), None) => "Не запущено или нет связи",
-                            (None, None) => "Неизвестен",
-                        };
-                        ui.label(format!("Режим: {mode}"));
-                        if let Some(message) = &self.system_message { ui.add(egui::Label::new(message).wrap()); }
-                        if let Some(error) = &self.system_status_error {
-                            notice(ui, format!("Ошибка состояния службы: {error}"), false);
-                        }
-                        ui.horizontal_wrapped(|ui| {
-                            for (label, args, enabled) in [
-                                ("Установить как службу", "--install-service", matches!(self.system_status, Some(WindowsServiceStatus::NotInstalled))),
-                                ("Удалить службу", "--uninstall-service", matches!(self.system_status, Some(WindowsServiceStatus::Stopped | WindowsServiceStatus::Running))),
-                                ("Запустить службу", "--start-service", matches!(self.system_status, Some(WindowsServiceStatus::Stopped))),
-                                ("Остановить службу", "--stop-service", matches!(self.system_status, Some(WindowsServiceStatus::Running))),
-                                ("Запустить портативно", "--console", self.status.is_none() && matches!(self.system_status, Some(WindowsServiceStatus::NotInstalled))),
-                            ] {
-                                if ui.add_enabled(enabled && !self.system_busy, egui::Button::new(label)).clicked() {
-                                    if args == "--install-service" && self.status.is_some() {
-                                        self.confirm_install = true;
-                                    } else {
-                                        self.system_busy = true;
-                                        self.send(Command::ServiceAction(args));
-                                    }
+                    egui::ScrollArea::vertical()
+                        .id_salt("settings")
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            ui.set_min_width(ui.available_width());
+
+                            section_card(ui, "Сетевой адаптер", |ui| {
+                                notice(ui, "Пустой выбор означает автоматический режим. Если отмечены все адаптеры, текущий режим определить невозможно: это может быть автоматический режим или явный выбор всех. Сохранение заменит список, включая отсутствующие в перечне адаптеры.", true);
+                                ui.add_space(4.0);
+                                ui.checkbox(&mut self.show_hidden_adapters, "Показать скрытые/служебные адаптеры");
+                                if self.adapters_loading { ui.label("Загрузка адаптеров…"); }
+                                if let Some(message) = &self.adapter_message {
+                                    if message.starts_with("Ошибка") { notice(ui, message.clone(), false); } else { ui.label(message); }
                                 }
-                            }
-                            if ui.add_enabled(self.status.as_ref().is_some_and(|status| status.portable), egui::Button::new("Остановить портативно")).clicked() {
-                                self.send(Command::StopPortable);
-                            }
-                            if ui.add_enabled(!self.system_busy, egui::Button::new("Обновить статус")).clicked() {
-                                self.system_busy = true;
-                                self.send(Command::SystemSettings);
-                            }
-                        });
-                        if self.confirm_install {
-                            notice(ui, "Обнаружено подключение к запущенному экземпляру. Закройте окно portable proxy-service перед установкой службы, чтобы избежать конфликта портов Mihomo.", true);
-                            ui.checkbox(&mut self.install_acknowledged, "Я закрыл окно portable proxy-service и понимаю риск конфликта портов");
-                            ui.horizontal(|ui| {
-                                if ui.add_enabled(self.install_acknowledged, egui::Button::new("Подтвердить установку службы")).clicked() {
-                                    self.confirm_install = false;
-                                    self.install_acknowledged = false;
-                                    self.system_busy = true;
-                                    self.send(Command::ServiceAction("--install-service"));
-                                }
-                                if ui.button("Отмена").clicked() { self.confirm_install = false; self.install_acknowledged = false; }
-                            });
-                        }
-                        ui.separator();
-                        ui.heading("Подписка Mihomo");
-                        let busy = self.subscription_saving || self.subscription_refreshing || self.subscription.as_ref().is_some_and(|status| status.updating);
-                        let ready = self.status.is_some() && self.subscription_baseline.is_some() && !busy;
-                        ui.label("URL подписки");
-                        ui.horizontal(|ui| {
-                            ui.add_enabled_ui(ready, |ui| {
-                                ui.add(egui::TextEdit::singleline(&mut self.subscription_form.url).hint_text("https://...").desired_width((ui.available_width() - 32.0).max(80.0)));
-                                if ui.button("✕").on_hover_text("Очистить URL").clicked() { self.subscription_form.url.clear(); }
-                            });
-                        });
-                        ui.horizontal_wrapped(|ui| {
-                            ui.label("Автообновление:");
-                            ui.add_enabled_ui(ready, |ui| {
-                                egui::ComboBox::from_id_salt("subscription_interval")
-                                    .selected_text(subscription_interval(self.subscription_form.auto_update_hours))
-                                    .show_ui(ui, |ui| {
-                                        for hours in [0, 6, 12, 24, 72, 168] {
-                                            ui.selectable_value(&mut self.subscription_form.auto_update_hours, hours, subscription_interval(hours));
+                                if let Some(adapters) = &mut self.adapters {
+                                    ui.add_enabled_ui(!self.adapters_loading && !self.adapters_applying, |ui| {
+                                        for adapter in adapters.iter_mut().filter(|adapter| self.show_hidden_adapters || adapter_visible(adapter)) {
+                                            let name = if !adapter.friendly_name.trim().is_empty() { &adapter.friendly_name } else if !adapter.description.trim().is_empty() { &adapter.description } else { &adapter.device_name };
+                                            let description = if !adapter.friendly_name.trim().is_empty() && !adapter.description.trim().is_empty() { format!(" — {}", adapter.description) } else { String::new() };
+                                            let label = format!("{}{} — {}", name, description, if adapter.is_up { "Подключён" } else { "Отключён" });
+                                            if ui.checkbox(&mut adapter.is_selected, label).on_hover_text(&adapter.device_name).changed() {
+                                                self.adapters_dirty = true;
+                                                self.adapter_message = None;
+                                            }
                                         }
                                     });
-                            });
-                        });
-                        ui.horizontal_wrapped(|ui| {
-                            let dirty = subscription_dirty(&self.subscription_form, self.subscription_baseline.as_ref());
-                            if ui.add_enabled(ready && dirty, egui::Button::new("Сохранить")).clicked() {
-                                self.subscription_saving = true;
-                                self.subscription_error = None;
-                                self.send(Command::SaveSubscription(self.subscription_form.clone()));
-                            }
-                            if ui.add_enabled(ready, egui::Button::new("Обновить сейчас")).clicked() {
-                                self.refresh_subscription(ui.ctx().clone());
-                            }
-                            if self.subscription_refreshing || self.subscription.as_ref().is_some_and(|status| status.updating) {
-                                ui.spinner();
-                                ui.label("Обновление подписки...");
-                            }
-                        });
-                        if let Some(status) = &self.subscription {
-                            ui.label(format!("Последнее обновление: {}", format_last_updated(status.last_updated_unix)));
-                            if let Some(info) = &status.user_info { ui.add(egui::Label::new(format_user_info(info)).wrap()); }
-                            if let Some(error) = &status.last_error { notice(ui, format!("Ошибка подписки: {error}"), false); }
-                        }
-                        if let Some(error) = &self.subscription_error {
-                            if self.connection_error.as_deref() != Some(error.as_str()) { notice(ui, error.clone(), false); }
-                        }
-                        ui.separator();
-                        ui.heading("Веб-панель");
-                        if let Some(info) = &self.controller_info {
-                            ui.label(format!("Controller: {}", info.controller_url));
-                            if !info.ui_installed {
-                                notice(ui, format!("Веб-панель не установлена. Распакуйте compressed-dist.tgz от metacubexd в каталог {}, чтобы файл index.html находился непосредственно в этом каталоге.", info.ui_dir), true);
-                            }
-                        } else if let Some(error) = &self.controller_error {
-                            notice(ui, format!("Ошибка контроллера: {error}"), false);
-                        } else {
-                            ui.label("Информация о контроллере недоступна");
-                        }
-                        ui.separator();
-                        ui.heading("Автозапуск");
-                        if let Some(mut enabled) = self.autostart {
-                            if ui.add_enabled(!self.system_busy, egui::Checkbox::new(&mut enabled, "Запускать трей вместе с Windows")).changed() {
-                                self.system_busy = true;
-                                self.send(Command::Autostart(enabled));
-                            }
-                        }
-                        if let Some(error) = &self.autostart_error {
-                            notice(ui, format!("Ошибка автозапуска: {error}"), false);
-                        }
-                        ui.separator();
-                        ui.heading("Сетевые адаптеры");
-                        notice(ui, "Пустой выбор означает автоматический режим. Если отмечены все адаптеры, текущий режим определить невозможно: это может быть автоматический режим или явный выбор всех. Сохранение заменит список, включая отсутствующие в перечне адаптеры.", true);
-                        ui.checkbox(&mut self.show_hidden_adapters, "Показать скрытые/служебные адаптеры");
-                        if self.adapters_loading { ui.label("Загрузка адаптеров…"); }
-                        if let Some(message) = &self.adapter_message {
-                            if message.starts_with("Ошибка") { notice(ui, message.clone(), false); } else { ui.label(message); }
-                        }
-                        if let Some(adapters) = &mut self.adapters {
-                            ui.add_enabled_ui(!self.adapters_loading && !self.adapters_applying, |ui| {
-                                for adapter in adapters.iter_mut().filter(|adapter| self.show_hidden_adapters || adapter_visible(adapter)) {
-                                    let name = if !adapter.friendly_name.trim().is_empty() { &adapter.friendly_name } else if !adapter.description.trim().is_empty() { &adapter.description } else { &adapter.device_name };
-                                    let description = if !adapter.friendly_name.trim().is_empty() && !adapter.description.trim().is_empty() { format!(" — {}", adapter.description) } else { String::new() };
-                                    let label = format!("{}{} — {}", name, description, if adapter.is_up { "Подключён" } else { "Отключён" });
-                                    if ui.checkbox(&mut adapter.is_selected, label).on_hover_text(&adapter.device_name).changed() {
-                                        self.adapters_dirty = true;
+                                }
+                                ui.add_space(4.0);
+                                ui.horizontal_wrapped(|ui| {
+                                    let selected: Vec<String> = self.adapters.as_ref().into_iter().flatten()
+                                        .filter(|adapter| adapter.is_selected).map(|adapter| adapter.device_name.clone()).collect();
+                                    if ui.add_enabled(self.adapters_dirty && !self.adapters_applying && !self.adapters_loading, egui::Button::new("Применить адаптеры")).clicked() {
+                                        self.adapters_applying = true;
                                         self.adapter_message = None;
+                                        self.send(Command::UpdateAdapters(selected));
                                     }
+                                    if ui.add_enabled(!self.adapters_applying && !self.adapters_loading, egui::Button::new("Сбросить (Авто)")).clicked() {
+                                        self.adapters_applying = true;
+                                        self.adapter_message = None;
+                                        self.send(Command::UpdateAdapters(Vec::new()));
+                                    }
+                                    if ui.add_enabled(!self.adapters_dirty && !self.adapters_loading && !self.adapters_applying, egui::Button::new("Обновить адаптеры")).clicked() {
+                                        self.adapters_loading = true;
+                                        self.send(Command::Adapters);
+                                    }
+                                });
+                            });
+
+                            section_card(ui, "Подписка Mihomo", |ui| {
+                                let busy = self.subscription_saving || self.subscription_refreshing || self.subscription.as_ref().is_some_and(|status| status.updating);
+                                let ready = self.status.is_some() && self.subscription_baseline.is_some() && !busy;
+                                ui.label("URL подписки");
+                                ui.horizontal(|ui| {
+                                    ui.add_enabled_ui(ready, |ui| {
+                                        ui.add(egui::TextEdit::singleline(&mut self.subscription_form.url).hint_text("https://...").desired_width((ui.available_width() - 36.0).max(80.0)));
+                                        if ui.button("✕").on_hover_text("Очистить URL").clicked() { self.subscription_form.url.clear(); }
+                                    });
+                                });
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label("Автообновление:");
+                                    ui.add_enabled_ui(ready, |ui| {
+                                        egui::ComboBox::from_id_salt("subscription_interval")
+                                            .selected_text(subscription_interval(self.subscription_form.auto_update_hours))
+                                            .show_ui(ui, |ui| {
+                                                for hours in [0, 6, 12, 24, 72, 168] {
+                                                    ui.selectable_value(&mut self.subscription_form.auto_update_hours, hours, subscription_interval(hours));
+                                                }
+                                            });
+                                    });
+                                });
+                                ui.horizontal_wrapped(|ui| {
+                                    let dirty = subscription_dirty(&self.subscription_form, self.subscription_baseline.as_ref());
+                                    if ui.add_enabled(ready && dirty, egui::Button::new("Сохранить")).clicked() {
+                                        self.subscription_saving = true;
+                                        self.subscription_error = None;
+                                        self.send(Command::SaveSubscription(self.subscription_form.clone()));
+                                    }
+                                    if ui.add_enabled(ready, egui::Button::new("Обновить сейчас")).clicked() {
+                                        self.refresh_subscription(ui.ctx().clone());
+                                    }
+                                    if self.subscription_refreshing || self.subscription.as_ref().is_some_and(|status| status.updating) {
+                                        ui.spinner();
+                                        ui.label("Обновление подписки...");
+                                    }
+                                });
+                                if let Some(status) = &self.subscription {
+                                    ui.label(format!("Последнее обновление: {}", format_last_updated(status.last_updated_unix)));
+                                    if let Some(info) = &status.user_info { ui.add(egui::Label::new(format_user_info(info)).wrap()); }
+                                    if let Some(error) = &status.last_error { notice(ui, format!("Ошибка подписки: {error}"), false); }
+                                }
+                                if let Some(error) = &self.subscription_error {
+                                    if self.connection_error.as_deref() != Some(error.as_str()) { notice(ui, error.clone(), false); }
                                 }
                             });
-                        }
-                        ui.horizontal_wrapped(|ui| {
-                            let selected: Vec<String> = self.adapters.as_ref().into_iter().flatten()
-                                .filter(|adapter| adapter.is_selected).map(|adapter| adapter.device_name.clone()).collect();
-                            if ui.add_enabled(self.adapters_dirty && !self.adapters_applying && !self.adapters_loading, egui::Button::new("Применить адаптеры")).clicked() {
-                                self.adapters_applying = true;
-                                self.adapter_message = None;
-                                self.send(Command::UpdateAdapters(selected));
-                            }
-                            if ui.add_enabled(!self.adapters_applying && !self.adapters_loading, egui::Button::new("Сбросить (Авто)")).clicked() {
-                                self.adapters_applying = true;
-                                self.adapter_message = None;
-                                self.send(Command::UpdateAdapters(Vec::new()));
-                            }
-                            if ui.add_enabled(!self.adapters_dirty && !self.adapters_loading && !self.adapters_applying, egui::Button::new("Обновить адаптеры")).clicked() {
-                                self.adapters_loading = true;
-                                self.send(Command::Adapters);
-                            }
+
+                            section_card(ui, "Режим работы и служба Windows (VpnProxyRouter)", |ui| {
+                                let status = match &self.system_status {
+                                    Some(WindowsServiceStatus::NotInstalled) => "Не установлена",
+                                    Some(WindowsServiceStatus::Stopped) => "Остановлена",
+                                    Some(WindowsServiceStatus::Running) => "Работает",
+                                    None => "Неизвестно",
+                                };
+                                ui.label(format!("Состояние: {status}"));
+                                let mode = match (&self.system_status, &self.status) {
+                                    (_, Some(status)) if status.portable => "Portable (подключено)",
+                                    (_, Some(_)) => "Служба Windows (подключена)",
+                                    (Some(WindowsServiceStatus::Running), None) => "Служба Windows (нет связи)",
+                                    (Some(_), None) => "Не запущено или нет связи",
+                                    (None, None) => "Неизвестен",
+                                };
+                                ui.label(format!("Режим: {mode}"));
+                                if let Some(message) = &self.system_message { ui.add(egui::Label::new(message).wrap()); }
+                                if let Some(error) = &self.system_status_error {
+                                    notice(ui, format!("Ошибка состояния службы: {error}"), false);
+                                }
+                                ui.add_space(4.0);
+                                ui.horizontal_wrapped(|ui| {
+                                    for (label, args, enabled) in [
+                                        ("Установить как службу", "--install-service", matches!(self.system_status, Some(WindowsServiceStatus::NotInstalled))),
+                                        ("Удалить службу", "--uninstall-service", matches!(self.system_status, Some(WindowsServiceStatus::Stopped | WindowsServiceStatus::Running))),
+                                        ("Запустить службу", "--start-service", matches!(self.system_status, Some(WindowsServiceStatus::Stopped))),
+                                        ("Остановить службу", "--stop-service", matches!(self.system_status, Some(WindowsServiceStatus::Running))),
+                                        ("Запустить портативно", "--console", self.status.is_none() && matches!(self.system_status, Some(WindowsServiceStatus::NotInstalled))),
+                                    ] {
+                                        if ui.add_enabled(enabled && !self.system_busy, egui::Button::new(label)).clicked() {
+                                            if args == "--install-service" && self.status.is_some() {
+                                                self.confirm_install = true;
+                                            } else {
+                                                self.system_busy = true;
+                                                self.send(Command::ServiceAction(args));
+                                            }
+                                        }
+                                    }
+                                    if ui.add_enabled(self.status.as_ref().is_some_and(|status| status.portable), egui::Button::new("Остановить портативно")).clicked() {
+                                        self.send(Command::StopPortable);
+                                    }
+                                    if ui.add_enabled(!self.system_busy, egui::Button::new("Обновить статус")).clicked() {
+                                        self.system_busy = true;
+                                        self.send(Command::SystemSettings);
+                                    }
+                                });
+                                if self.confirm_install {
+                                    ui.add_space(4.0);
+                                    notice(ui, "Обнаружено подключение к запущенному экземпляру. Закройте окно portable proxy-service перед установкой службы, чтобы избежать конфликта портов Mihomo.", true);
+                                    ui.checkbox(&mut self.install_acknowledged, "Я закрыл окно portable proxy-service и понимаю риск конфликта портов");
+                                    ui.horizontal(|ui| {
+                                        if ui.add_enabled(self.install_acknowledged, egui::Button::new("Подтвердить установку службы")).clicked() {
+                                            self.confirm_install = false;
+                                            self.install_acknowledged = false;
+                                            self.system_busy = true;
+                                            self.send(Command::ServiceAction("--install-service"));
+                                        }
+                                        if ui.button("Отмена").clicked() { self.confirm_install = false; self.install_acknowledged = false; }
+                                    });
+                                }
+                            });
+
+                            ui.columns(2, |columns| {
+                                section_card_sized(&mut columns[0], "Автозапуск", 48.0, |ui| {
+                                    if let Some(mut enabled) = self.autostart {
+                                        if ui.add_enabled(!self.system_busy, egui::Checkbox::new(&mut enabled, "Запускать трей вместе с Windows")).changed() {
+                                            self.system_busy = true;
+                                            self.send(Command::Autostart(enabled));
+                                        }
+                                    }
+                                    if let Some(error) = &self.autostart_error {
+                                        notice(ui, format!("Ошибка автозапуска: {error}"), false);
+                                    }
+                                });
+
+                                section_card_sized(&mut columns[1], "Веб-панель", 48.0, |ui| {
+                                    if let Some(info) = &self.controller_info {
+                                        ui.label(format!("Controller: {}", info.controller_url));
+                                        if !info.ui_installed {
+                                            notice(ui, format!("Веб-панель не установлена. Распакуйте compressed-dist.tgz от metacubexd в каталог {}, чтобы файл index.html находился непосредственно в этом каталоге.", info.ui_dir), true);
+                                        }
+                                    } else if let Some(error) = &self.controller_error {
+                                        notice(ui, format!("Ошибка контроллера: {error}"), false);
+                                    } else {
+                                        ui.label("Информация о контроллере недоступна");
+                                    }
+                                });
+                            });
                         });
-                    });
+                }
+                Tab::Components => {
+                    egui::ScrollArea::vertical()
+                        .id_salt("components")
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            ui.set_min_width(ui.available_width());
+                            self.show_components(ui);
+                        });
                 }
                 Tab::Logs => {
                     ui.horizontal_wrapped(|ui| {
@@ -1597,10 +2202,14 @@ impl eframe::App for ProxyUiApp {
                                 }
                             });
                     });
+                    ui.add_space(4.0);
                     let filter = self.log_filter.to_lowercase();
                     egui::ScrollArea::vertical()
+                        .id_salt("logs")
+                        .auto_shrink([false, false])
                         .stick_to_bottom(true)
                         .show(ui, |ui| {
+                            ui.set_min_width(ui.available_width());
                             for entry in &self.logs {
                                 if !self.log_category.matches(entry)
                                     || !self.log_action.matches(entry)
@@ -1626,5 +2235,8 @@ impl eframe::App for ProxyUiApp {
                 }
             }
         });
+
+        paint_window_border(ui.ctx());
+        handle_window_resize(ui.ctx());
     }
 }

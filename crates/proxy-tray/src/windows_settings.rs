@@ -12,9 +12,12 @@ const SC_MANAGER_CONNECT: u32 = 0x0001;
 const KEY_QUERY_VALUE: u32 = 0x0001;
 const KEY_SET_VALUE: u32 = 0x0002;
 const REG_SZ: u32 = 1;
+const REG_DWORD: u32 = 4;
 const ERROR_FILE_NOT_FOUND: i32 = 2;
 const ERROR_MORE_DATA: i32 = 234;
 const HKEY_CURRENT_USER: isize = 0x80000001u32 as i32 as isize;
+const PERSONALIZE_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize";
+const SYSTEM_USES_LIGHT_THEME: &str = "SystemUsesLightTheme";
 
 type Handle = *mut c_void;
 
@@ -229,6 +232,45 @@ fn set_autostart_inner(enabled: bool) -> io::Result<()> {
     };
     if code != 0 && !(code == ERROR_FILE_NOT_FOUND && !enabled) { return Err(io::Error::from_raw_os_error(code)); }
     Ok(())
+}
+
+/// Reads `HKCU\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize\SystemUsesLightTheme`.
+/// Returns `true` when the taskbar uses a light theme (`1`), `false` for dark (`0`) or on error.
+pub fn system_uses_light_theme() -> bool {
+    let Ok(key_path) = wide(OsStr::new(PERSONALIZE_KEY)) else {
+        return false;
+    };
+    let Ok(value_name) = wide(OsStr::new(SYSTEM_USES_LIGHT_THEME)) else {
+        return false;
+    };
+    let mut handle = ptr::null_mut();
+    let code = unsafe {
+        RegOpenKeyExW(
+            HKEY_CURRENT_USER as Handle,
+            key_path.as_ptr(),
+            0,
+            KEY_QUERY_VALUE,
+            &mut handle,
+        )
+    };
+    if code != 0 {
+        return false;
+    }
+    let key = RegHandle(handle);
+    let mut kind = 0u32;
+    let mut data = 0u32;
+    let mut size = std::mem::size_of::<u32>() as u32;
+    let code = unsafe {
+        RegQueryValueExW(
+            key.0,
+            value_name.as_ptr(),
+            ptr::null_mut(),
+            &mut kind,
+            (&mut data as *mut u32).cast(),
+            &mut size,
+        )
+    };
+    code == 0 && kind == REG_DWORD && size == 4 && data != 0
 }
 
 #[cfg(test)]
